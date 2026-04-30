@@ -1,0 +1,340 @@
+"""Tests for OdooClient — JSON-RPC client for Odoo.
+
+TDD RED phase: tests reference src/chrono/odoo.py which does not exist yet.
+
+Design contract:
+    class OdooClient:
+        def __init__(self, url: str, user: str, api_key: str) -> None
+        async def authenticate(self) -> None         # raises AuthError on failure
+        async def list_projects(self) -> list[dict]
+        async def list_tasks(self, project_id: int) -> list[dict]
+        async def create_task(self, project_id: int, name: str) -> dict
+        async def create_timesheet_entry(
+            self, project_id: int, task_id: int,
+            hours: float, description: str, date: str
+        ) -> int
+
+JSON-RPC endpoints:
+    POST /web/session/authenticate  — returns uid (int) or False on bad creds
+    POST /web/dataset/call_kw       — generic model method calls
+
+401 retry semantics (test 6):
+    1st request (call_kw) → HTTP 401 (call #1)
+    client re-authenticates: POST /web/session/authenticate → HTTP 401 (call #2)
+    AuthError raised. Total = exactly 2 HTTP requests.
+"""
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from chrono.errors import AuthError, OdooError
+from chrono.odoo import OdooClient
+
+
+# ---------------------------------------------------------------------------
+# Transport helpers
+# ---------------------------------------------------------------------------
+
+
+def make_transport(responses: list[dict | tuple]) -> httpx.MockTransport:
+    """Return an httpx.MockTransport that serves the given responses in order.
+
+    Each entry in `responses` is either:
+      - dict  → returned as JSON with HTTP 200
+      - tuple (status_code, dict) → returned with given status and body
+    Cycles through the list (modulo length) if more requests than responses.
+    """
+    idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        entry = responses[idx % len(responses)]
+        idx += 1
+        if isinstance(entry, tuple):
+            status_code, body = entry
+            return httpx.Response(status_code, json=body)
+        return httpx.Response(200, json=entry)
+
+    return httpx.MockTransport(handler)
+
+
+def counting_transport(response: dict | tuple, *, calls: list[int]) -> httpx.MockTransport:
+    """MockTransport that records call count into the ``calls`` list and always
+    returns the same response.  ``calls`` is mutated in-place."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if isinstance(response, tuple):
+            status_code, body = response
+            return httpx.Response(status_code, json=body)
+        return httpx.Response(200, json=response)
+
+    return httpx.MockTransport(handler)
+
+
+def make_client(transport: httpx.MockTransport, api_key: str = "test_key") -> OdooClient:
+    """Convenience factory: create OdooClient backed by a MockTransport."""
+    return OdooClient(
+        url="http://odoo.test",
+        user="user@test.com",
+        api_key=api_key,
+        transport=transport,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+
+class TestAuthenticate:
+    async def test_authenticate_stores_uid_on_success(self):
+        """authenticate() must store the uid returned by /web/session/authenticate."""
+        transport = make_transport([{"jsonrpc": "2.0", "id": None, "result": 42}])
+        client = make_client(transport)
+        await client.authenticate()
+        # Authenticated — list_projects should succeed (uid is stored internally).
+        # We verify by checking that a subsequent call_kw does not re-auth unnecessarily.
+        # Direct UID check: inspect _uid attribute (private but verifiable).
+        assert client._uid == 42
+
+    async def test_authenticate_raises_auth_error_when_uid_is_false(self):
+        """authenticate() must raise AuthError when Odoo returns uid=False."""
+        transport = make_transport([{"jsonrpc": "2.0", "id": None, "result": False}])
+        client = make_client(transport)
+        with pytest.raises(AuthError):
+            await client.authenticate()
+
+
+# ---------------------------------------------------------------------------
+# list_projects — happy path
+# ---------------------------------------------------------------------------
+
+
+class TestListProjects:
+    async def test_happy_path_returns_list_of_dicts(self):
+        """list_projects() must return the list from the Odoo JSON-RPC result."""
+        projects_payload = [{"id": 1, "name": "My Project"}, {"id": 2, "name": "Other"}]
+        # First response = authenticate → uid=1, second = list_projects result
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},           # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": projects_payload},  # list_projects
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_projects()
+        assert len(result) == 2
+        assert result[0]["id"] == 1
+        assert result[0]["name"] == "My Project"
+
+    async def test_empty_result_returns_empty_list(self):
+        """list_projects() with an empty Odoo result must return []."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},   # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": []},  # list_projects → empty
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_projects()
+        assert result == []
+
+
+# ---------------------------------------------------------------------------
+# list_tasks — happy path
+# ---------------------------------------------------------------------------
+
+
+class TestListTasks:
+    async def test_happy_path_returns_tasks_for_project(self):
+        """list_tasks(project_id) must return tasks filtered by that project."""
+        tasks_payload = [
+            {"id": 10, "name": "Task A"},
+            {"id": 11, "name": "Task B"},
+        ]
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},             # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": tasks_payload}, # list_tasks
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_tasks(project_id=5)
+        assert len(result) == 2
+        assert result[0]["id"] == 10
+        assert result[0]["name"] == "Task A"
+
+
+# ---------------------------------------------------------------------------
+# create_task — idempotency and new creation
+# ---------------------------------------------------------------------------
+
+
+class TestCreateTask:
+    async def test_idempotent_returns_existing_task_without_creating(self):
+        """create_task() must return the existing task when one already exists.
+
+        Sequence: authenticate → search_read (returns existing) → no create call.
+        The returned dict must contain the existing task's id and name.
+        """
+        existing_task = {"id": 99, "name": "Existing Task"}
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},              # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": [existing_task]},# search_read → found
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.create_task(project_id=5, name="Existing Task")
+        assert result["id"] == 99
+        assert result["name"] == "Existing Task"
+
+    async def test_new_task_creates_and_returns_new_dict(self):
+        """create_task() must call create when search returns empty and return new id."""
+        new_id = 200
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},   # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": []},  # search_read → empty
+            {"jsonrpc": "2.0", "id": None, "result": new_id},  # create → new id
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.create_task(project_id=5, name="Brand New Task")
+        assert result["id"] == new_id
+        assert result["name"] == "Brand New Task"
+
+
+# ---------------------------------------------------------------------------
+# create_timesheet_entry — happy path
+# ---------------------------------------------------------------------------
+
+
+class TestCreateTimesheetEntry:
+    async def test_happy_path_returns_entry_id(self):
+        """create_timesheet_entry() must return the int id from the create result."""
+        entry_id = 777
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},        # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": entry_id}, # create → entry id
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.create_timesheet_entry(
+            project_id=5,
+            task_id=10,
+            hours=1.5,
+            description="worked on login",
+            date="2026-04-30",
+        )
+        assert result == entry_id
+
+    async def test_negative_hours_raises_value_error(self):
+        """Negative hours must raise ValueError before any HTTP call."""
+        calls: list[int] = []
+        transport = counting_transport(
+            {"jsonrpc": "2.0", "id": None, "result": 999},
+            calls=calls,
+        )
+        client = make_client(transport)
+        with pytest.raises(ValueError, match="hours"):
+            await client.create_timesheet_entry(
+                project_id=5,
+                task_id=10,
+                hours=-1.0,
+                description="negative",
+                date="2026-04-30",
+            )
+        # No HTTP request must have been made
+        assert len(calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# 401 retry — raises AuthError after exactly 2 HTTP calls
+# ---------------------------------------------------------------------------
+
+
+class TestRetryOn401:
+    async def test_401_triggers_one_auth_retry_then_raises_auth_error(self):
+        """401 from call_kw triggers one re-authenticate attempt.
+
+        Retry sequence (all mocked to return 401):
+          Call #1: list_projects → POST /web/dataset/call_kw → HTTP 401
+          Call #2: re-authenticate → POST /web/session/authenticate → HTTP 401
+          → AuthError raised
+
+        Total HTTP requests = exactly 2.
+        """
+        calls: list[int] = []
+        transport = counting_transport((401, {}), calls=calls)
+        # Authenticate upfront succeeds (we pre-seed _uid to bypass initial auth check)
+        client = OdooClient(
+            url="http://odoo.test",
+            user="user@test.com",
+            api_key="secret_key",
+            transport=transport,
+        )
+        # Pre-set uid so we skip the initial authenticate step and go straight
+        # to list_projects hitting call_kw.
+        client._uid = 1  # type: ignore[attr-defined]
+        with pytest.raises(AuthError):
+            await client.list_projects()
+        # Exactly 2 HTTP calls: 1 for list_projects (call_kw) + 1 for re-auth
+        assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# API error in result → OdooError
+# ---------------------------------------------------------------------------
+
+
+class TestApiErrorRaisesOdooError:
+    async def test_error_key_in_result_raises_odoo_error(self):
+        """JSON-RPC error in result body must raise OdooError."""
+        error_payload = {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": 200,
+                "message": "Odoo Server Error",
+                "data": {"message": "something went wrong"},
+            },
+        }
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},  # authenticate
+            error_payload,                                  # list_projects → error
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        with pytest.raises(OdooError):
+            await client.list_projects()
+
+    async def test_odoo_error_message_does_not_contain_api_key(self):
+        """OdooError raised from an API error must NOT include the api_key in its message."""
+        api_key = "super_secret_api_key_123"
+        error_payload = {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": 200,
+                "message": "Odoo Server Error",
+                "data": {"message": "something went wrong"},
+            },
+        }
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},  # authenticate
+            error_payload,                                  # list_projects → error
+        ])
+        client = OdooClient(
+            url="http://odoo.test",
+            user="user@test.com",
+            api_key=api_key,
+            transport=transport,
+        )
+        await client.authenticate()
+        try:
+            await client.list_projects()
+            pytest.fail("Expected OdooError was not raised")
+        except OdooError as exc:
+            assert api_key not in str(exc), (
+                f"api_key leaked into OdooError message: {str(exc)!r}"
+            )
