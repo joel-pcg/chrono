@@ -1,12 +1,10 @@
 """Tests for OdooClient — JSON-RPC client for Odoo.
 
-TDD RED phase: tests reference src/chrono/odoo.py which does not exist yet.
-
 Design contract:
     class OdooClient:
-        def __init__(self, url: str, user: str, api_key: str) -> None
+        def __init__(self, url: str, user: str, db: str, api_key: str) -> None
         async def authenticate(self) -> None         # raises AuthError on failure
-        async def list_projects(self) -> list[dict]
+        async def list_projects(self) -> list[dict]  # filtered to current user
         async def list_tasks(self, project_id: int) -> list[dict]
         async def create_task(self, project_id: int, name: str) -> dict
         async def create_timesheet_entry(
@@ -14,13 +12,13 @@ Design contract:
             hours: float, description: str, date: str
         ) -> int
 
-JSON-RPC endpoints:
-    POST /web/session/authenticate  — returns uid (int) or False on bad creds
-    POST /web/dataset/call_kw       — generic model method calls
+JSON-RPC endpoint: POST /jsonrpc
+    service=common / method=authenticate  → uid (int) or False
+    service=object  / method=execute_kw   → model method calls
 
-401 retry semantics (test 6):
-    1st request (call_kw) → HTTP 401 (call #1)
-    client re-authenticates: POST /web/session/authenticate → HTTP 401 (call #2)
+401 retry semantics:
+    1st request (execute_kw) → HTTP 401 (call #1)
+    client re-authenticates → HTTP 401 (call #2)
     AuthError raised. Total = exactly 2 HTTP requests.
 """
 
@@ -79,6 +77,7 @@ def make_client(transport: httpx.MockTransport, api_key: str = "test_key") -> Od
     """Convenience factory: create OdooClient backed by a MockTransport."""
     return OdooClient(
         url="http://odoo.test",
+        db="test-db",
         user="user@test.com",
         api_key=api_key,
         transport=transport,
@@ -140,6 +139,33 @@ class TestListProjects:
         await client.authenticate()
         result = await client.list_projects()
         assert result == []
+
+    async def test_filters_by_authenticated_uid(self):
+        """list_projects() must filter projects to those where the user is a member."""
+        import json
+
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            body = json.loads(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                # authenticate → return uid 42
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 42})
+            # list_projects call
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": []})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        await client.list_projects()
+
+        # Inspect the second request (list_projects) for the uid filter
+        second = json.loads(recorded[1])
+        # execute_kw args: [db, uid, api_key, model, method, args_list, kwargs]
+        domain = second["params"]["args"][6]["domain"]
+        assert ["favorite_user_ids", "in", [42]] in domain
 
 
 # ---------------------------------------------------------------------------
@@ -266,9 +292,9 @@ class TestRetryOn401:
         """
         calls: list[int] = []
         transport = counting_transport((401, {}), calls=calls)
-        # Authenticate upfront succeeds (we pre-seed _uid to bypass initial auth check)
         client = OdooClient(
             url="http://odoo.test",
+            db="test-db",
             user="user@test.com",
             api_key="secret_key",
             transport=transport,
@@ -326,6 +352,7 @@ class TestApiErrorRaisesOdooError:
         ])
         client = OdooClient(
             url="http://odoo.test",
+            db="test-db",
             user="user@test.com",
             api_key=api_key,
             transport=transport,
@@ -338,3 +365,81 @@ class TestApiErrorRaisesOdooError:
             assert api_key not in str(exc), (
                 f"api_key leaked into OdooError message: {str(exc)!r}"
             )
+
+
+# ---------------------------------------------------------------------------
+# list_my_tasks — Phase 2
+# ---------------------------------------------------------------------------
+
+
+class TestListMyTasks:
+    async def test_happy_path_sends_correct_domain_and_unpacks_many2one(self):
+        """list_my_tasks() must use domain [["user_ids","in",[uid]]] and unpack
+        project_id from Odoo's Many2one [id, name] tuple into separate fields."""
+        recorded: list[bytes] = []
+
+        tasks_payload = [
+            {"id": 10, "name": "Build parser", "project_id": [5, "Project Alpha"]},
+            {"id": 11, "name": "Write docs",   "project_id": [5, "Project Alpha"]},
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 42})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": tasks_payload})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_my_tasks()
+
+        # Domain check
+        second = json.loads(recorded[1])
+        domain = second["params"]["args"][6]["domain"]
+        assert ["user_ids", "in", [42]] in domain
+
+        # Return shape check — Many2one tuple must be unpacked
+        assert len(result) == 2
+        assert result[0]["id"] == 10
+        assert result[0]["name"] == "Build parser"
+        assert result[0]["project_id"] == 5
+        assert result[0]["project_name"] == "Project Alpha"
+        assert result[1]["project_id"] == 5
+        assert result[1]["project_name"] == "Project Alpha"
+
+    async def test_no_assigned_tasks_returns_empty_list(self):
+        """list_my_tasks() with zero assigned tasks must return [] without error."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},   # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": []},  # list_my_tasks → empty
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_my_tasks()
+        assert result == []
+
+    async def test_missing_user_ids_field_raises_odoo_error(self):
+        """list_my_tasks() must raise OdooError referencing user_ids and Odoo 16/17 CE
+        when the server schema does not expose the user_ids field."""
+        error_payload = {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": 200,
+                "message": "Odoo Server Error",
+                "data": {"message": "Invalid field 'user_ids' on model 'project.task'"},
+            },
+        }
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},  # authenticate
+            error_payload,                                  # list_my_tasks → error
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        with pytest.raises(OdooError) as exc_info:
+            await client.list_my_tasks()
+        msg = str(exc_info.value)
+        assert "user_ids" in msg
+        assert "16" in msg or "17" in msg

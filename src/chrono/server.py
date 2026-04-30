@@ -1,4 +1,4 @@
-"""Chrono MCP server — six tool-decorated async functions.
+"""Chrono MCP server — seven tool-decorated async functions.
 
 Design decisions:
 - FastMCP decorator API used (auto-generates schemas from type hints).
@@ -9,6 +9,10 @@ Design decisions:
 - close_session: checks _session.start_time is not None before logging hours.
 - log_from_branch: 1.0h per ConceptualEntry (flat, deterministic allocation).
   Filter commits by committed_datetime within the since_hours window.
+- suggest_task_from_branch: reads git context, fetches list_my_tasks(), delegates
+  ranking to matcher.suggest(). Signal detection uses matcher internals
+  (_tokenize, _BRANCH_STOPWORDS) to determine status before calling suggest().
+  Status priority: no_tasks_found > detached_head > branch_not_informative > ok.
 """
 from __future__ import annotations
 
@@ -21,6 +25,8 @@ from mcp.server.fastmcp import FastMCP
 
 from chrono.errors import NoRepoError
 from chrono.grouper import Commit, group
+from chrono import matcher
+from chrono.matcher import _BRANCH_STOPWORDS, _tokenize
 from chrono.odoo import OdooClient
 from chrono.session import _session
 
@@ -31,15 +37,17 @@ mcp = FastMCP("chrono")
 _client: OdooClient | None = None
 
 
-def _get_client() -> OdooClient:
-    """Return the module-level client, creating it lazily from env vars if needed."""
+async def _get_client() -> OdooClient:
+    """Return the module-level client, creating and authenticating it lazily."""
     global _client
     if _client is None:
         _client = OdooClient(
             url=os.environ["ODOO_URL"],
+            db=os.environ["ODOO_DB"],
             user=os.environ["ODOO_USER"],
             api_key=os.environ["ODOO_API_KEY"],
         )
+        await _client.authenticate()
     return _client
 
 
@@ -56,14 +64,14 @@ def _today_iso() -> str:
 @mcp.tool()
 async def get_projects() -> list[dict]:
     """Return the list of active Odoo projects visible to the configured user."""
-    client = _get_client()
+    client = await _get_client()
     return await client.list_projects()
 
 
 @mcp.tool()
 async def get_tasks(project_id: int) -> list[dict]:
     """Return tasks associated with the given project."""
-    client = _get_client()
+    client = await _get_client()
     return await client.list_tasks(project_id)
 
 
@@ -74,7 +82,7 @@ async def create_task(project_id: int, name: str) -> dict:
     Idempotent: if a task with the given name already exists on the project,
     the existing task dict is returned without creating a duplicate.
     """
-    client = _get_client()
+    client = await _get_client()
     return await client.create_task(project_id, name)
 
 
@@ -92,7 +100,7 @@ async def log_hours(
     if hours <= 0:
         raise ValueError(f"hours must be positive, got {hours!r}")
 
-    client = _get_client()
+    client = await _get_client()
     date_str = _today_iso()
     entry_id = await client.create_timesheet_entry(
         project_id=project_id,
@@ -124,7 +132,7 @@ async def close_session(
     detected_hours = _session.duration_hours()
     logged_hours = hours_override if hours_override is not None else detected_hours
 
-    client = _get_client()
+    client = await _get_client()
     date_str = _today_iso()
     entry_id = await client.create_timesheet_entry(
         project_id=project_id,
@@ -146,17 +154,37 @@ async def close_session(
 
 @mcp.tool()
 async def log_from_branch(
-    project_id: int,
-    task_id: int,
+    project_id: int | None = None,
+    task_id: int | None = None,
     since_hours: int = 24,
 ) -> dict:
     """Read the git log of cwd, group conventional commits, and log entries in Odoo.
+
+    Dual-mode dispatch:
+    - Both project_id and task_id absent → suggest mode (no Odoo writes).
+    - Both provided → log mode (creates timesheet entries).
+    - Exactly one provided → error, no side effects.
 
     One timesheet entry of 1.0h is created per ConceptualEntry produced by
     grouper.group(). Non-conventional commits pass through with warning=True.
 
     Raises NoRepoError if cwd is not a git repository.
     """
+    # 1. Asymmetric guard — must precede any I/O
+    if (project_id is None) != (task_id is None):
+        return {
+            "status": "error",
+            "message": "Provide both project_id and task_id, or neither.",
+        }
+
+    # 2. Suggest mode — both IDs absent
+    if project_id is None and task_id is None:
+        result = await _suggest_from_branch(since_hours)
+        if result["status"] == "ok":
+            result["status"] = "needs_confirmation"
+        return result
+
+    # 3. Log mode — both IDs provided
     try:
         repo = git.Repo(os.getcwd())
     except git.InvalidGitRepositoryError as exc:
@@ -172,7 +200,7 @@ async def log_from_branch(
     commits = [Commit(message=c.message.strip()) for c in raw_commits]
     entries = group(commits)
 
-    client = _get_client()
+    client = await _get_client()
     date_str = _today_iso()
 
     for entry in entries:
@@ -194,6 +222,133 @@ async def log_from_branch(
     }
 
 
+async def _suggest_from_branch(since_hours: int) -> dict:
+    """Private helper: validate since_hours, read git context, fetch tasks, rank candidates.
+
+    Raises:
+        ValueError: if since_hours < 1.
+        NoRepoError: if cwd is not a git repository.
+
+    Returns:
+        {
+            "status": "ok" | "branch_not_informative" | "no_tasks_found" | "detached_head",
+            "branch": str | None,
+            "commit_count": int,
+            "candidates": [...]
+        }
+    """
+    if since_hours < 1:
+        raise ValueError(f"since_hours must be >= 1, got {since_hours!r}")
+
+    try:
+        repo = git.Repo(os.getcwd())
+    except git.InvalidGitRepositoryError as exc:
+        raise NoRepoError(f"Not a git repository: {os.getcwd()}") from exc
+
+    # --- Detect branch name (TypeError in detached HEAD state) ---------------
+    branch_str: str | None
+    try:
+        branch_str = repo.active_branch.name
+    except TypeError:
+        branch_str = None
+
+    # --- Collect recent commit subjects --------------------------------------
+    cutoff = datetime.now(UTC) - timedelta(hours=since_hours)
+    raw_commits = [
+        c for c in repo.iter_commits()
+        if c.committed_datetime >= cutoff
+    ]
+    commit_subjects = [c.message.strip().split("\n")[0] for c in raw_commits]
+
+    # --- Fetch tasks ---------------------------------------------------------
+    client = await _get_client()
+    tasks = await client.list_my_tasks()
+
+    if not tasks:
+        return {
+            "status": "no_tasks_found",
+            "branch": branch_str,
+            "commit_count": len(raw_commits),
+            "candidates": [],
+        }
+
+    # --- Determine query signal ----------------------------------------------
+    # Compute branch tokens (applying stopwords) and commit tokens to detect
+    # whether there is any informative signal before calling matcher.suggest().
+    if branch_str is not None:
+        branch_tokens = _tokenize(branch_str) - _BRANCH_STOPWORDS
+    else:
+        branch_tokens = frozenset()
+
+    commit_tokens: frozenset[str] = frozenset()
+    for subject in commit_subjects:
+        commit_tokens = commit_tokens | _tokenize(subject)
+
+    query_tokens = branch_tokens | commit_tokens
+
+    # Build status
+    if branch_str is None:
+        # Detached HEAD — ranking proceeds on commit subjects only
+        status = "detached_head"
+    elif not query_tokens:
+        status = "branch_not_informative"
+    else:
+        status = "ok"
+
+    # --- Rank tasks ----------------------------------------------------------
+    candidates = matcher.suggest(
+        branch=branch_str if branch_str is not None else "",
+        commits=commit_subjects,
+        tasks=tasks,
+    )
+
+    return {
+        "status": status,
+        "branch": branch_str,
+        "commit_count": len(raw_commits),
+        "candidates": [
+            {
+                "task_id": c.task_id,
+                "task_name": c.task_name,
+                "project_id": c.project_id,
+                "project_name": c.project_name,
+                "score": c.score,
+                "confidence": c.confidence,
+            }
+            for c in candidates
+        ],
+    }
+
+
+@mcp.tool()
+async def suggest_task_from_branch(since_hours: int = 24) -> dict:
+    """Suggest Odoo tasks matching the current git branch + recent commits.
+
+    Reads the active branch name and recent commit subjects from the git repo
+    in cwd, fetches tasks assigned to the authenticated user, and returns a
+    ranked list of candidates based on token-overlap similarity.
+
+    Returns:
+        {
+            "status": "ok" | "branch_not_informative" | "no_tasks_found" | "detached_head",
+            "branch": str | None,
+            "commit_count": int,
+            "candidates": [
+                {
+                    "task_id": int, "task_name": str,
+                    "project_id": int, "project_name": str,
+                    "score": float, "confidence": "high"|"medium"|"low"
+                },
+                ...   # up to 3
+            ]
+        }
+
+    Raises:
+        ValueError: if since_hours < 1.
+    """
+    return await _suggest_from_branch(since_hours)
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
@@ -205,7 +360,7 @@ def main() -> None:
 
     load_dotenv()
 
-    required = ["ODOO_URL", "ODOO_USER", "ODOO_API_KEY"]
+    required = ["ODOO_URL", "ODOO_DB", "ODOO_USER", "ODOO_API_KEY"]
     missing = [k for k in required if not os.getenv(k)]
     if missing:
         raise RuntimeError(f"Missing required env vars: {missing}")

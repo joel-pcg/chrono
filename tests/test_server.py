@@ -27,7 +27,7 @@ log_from_branch hours allocation:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -445,3 +445,579 @@ class TestLogFromBranchNotARepo:
 
             with pytest.raises(NoRepoError):
                 await server_module.log_from_branch(project_id=5, task_id=10)
+
+
+# ---------------------------------------------------------------------------
+# 13. suggest_task_from_branch — happy path (informative branch, matching task)
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestTaskFromBranchHappyPath:
+    async def test_informative_branch_returns_ok_with_high_confidence(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() with an informative branch and a matching task
+        must return status 'ok', first candidate 'confidence: high', and ≤3 candidates.
+        """
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {
+                "id": 42,
+                "name": "Chrono MCP Server",
+                "project_id": 1,
+                "project_name": "Chrono",
+            }
+        ]
+
+        fake_commit = MagicMock()
+        # Use a subject that tokenizes cleanly — no conventional prefix colon noise
+        fake_commit.message = "chrono mcp server implementation"
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/chrono-mcp-server"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "ok"
+        assert len(result["candidates"]) <= 3
+        assert result["candidates"][0]["confidence"] == "high"
+        assert result["candidates"][0]["task_id"] == 42
+        assert result["branch"] == "feat/chrono-mcp-server"
+        assert result["commit_count"] >= 1
+
+    async def test_multiple_tasks_capped_at_three_candidates(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() with 5 tasks must return at most 3 candidates."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": i, "name": f"Task {i}", "project_id": 1, "project_name": "P"}
+            for i in range(1, 6)  # 5 tasks
+        ]
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/task-one"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = []
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        # When query IS informative, capped at 3 (matcher default top_n=3)
+        assert len(result["candidates"]) <= 3
+
+
+# ---------------------------------------------------------------------------
+# 14. suggest_task_from_branch — detached HEAD
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestTaskFromBranchDetachedHead:
+    async def test_detached_head_returns_detached_head_status(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() in detached HEAD state must return
+        status 'detached_head', branch=None, and not raise an unhandled exception.
+        """
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 1, "name": "Some Task", "project_id": 1, "project_name": "Proj"}
+        ]
+
+        fake_commit = MagicMock()
+        fake_commit.message = "feat: some work"
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        # Simulate detached HEAD — accessing active_branch raises TypeError
+        type(fake_repo).active_branch = PropertyMock(side_effect=TypeError)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "detached_head"
+        assert result["branch"] is None
+        assert "commit_count" in result
+        assert "candidates" in result
+
+    async def test_detached_head_still_returns_candidates_from_commit_subjects(
+        self, reset_server_state
+    ):
+        """Detached HEAD proceeds with commit subjects only — candidates must be returned."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 7, "name": "Some Work", "project_id": 1, "project_name": "P"}
+        ]
+
+        fake_commit = MagicMock()
+        fake_commit.message = "some work in progress"
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        type(fake_repo).active_branch = PropertyMock(side_effect=TypeError)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "detached_head"
+        assert result["branch"] is None
+        # Candidates are populated — ranking used commit subjects
+        assert len(result["candidates"]) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 15. suggest_task_from_branch — opaque branch (branch_not_informative)
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestTaskFromBranchNotInformative:
+    async def test_opaque_branch_and_non_informative_commits_returns_branch_not_informative(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() with branch 'main' and commits that produce
+        zero informative tokens after normalization must return status 'branch_not_informative'.
+        """
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 1, "name": "Some Task", "project_id": 1, "project_name": "Proj"}
+        ]
+
+        # Commit subject that produces zero meaningful tokens after normalization
+        # Empty message → _tokenize("") returns frozenset()
+        fake_commit = MagicMock()
+        fake_commit.message = ""
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "main"  # stopword → zero branch tokens
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "branch_not_informative"
+        assert result["branch"] == "main"
+
+    async def test_informative_branch_with_same_setup_returns_ok(
+        self, reset_server_state
+    ):
+        """An informative branch (non-stopword, non-empty tokens) returns 'ok', not 'branch_not_informative'."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 1, "name": "Some Task", "project_id": 1, "project_name": "Proj"}
+        ]
+
+        fake_commit = MagicMock()
+        fake_commit.message = ""
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/some-real-feature"  # informative tokens: some, real, feature
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# 16. suggest_task_from_branch — no tasks in Odoo
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestTaskFromBranchNoTasks:
+    async def test_empty_task_list_returns_no_tasks_found(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() when list_my_tasks() returns [] must return
+        status 'no_tasks_found' and candidates=[].
+        """
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = []
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/some-feature"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = []
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "no_tasks_found"
+        assert result["candidates"] == []
+
+    async def test_no_tasks_returns_commit_count_in_response(
+        self, reset_server_state
+    ):
+        """Even when no tasks are found, commit_count and branch must be present."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = []
+
+        fake_commit = MagicMock()
+        fake_commit.message = "some work"
+        fake_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/some-feature"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [fake_commit]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["status"] == "no_tasks_found"
+        assert result["commit_count"] == 1
+        assert result["branch"] == "feat/some-feature"
+
+
+# ---------------------------------------------------------------------------
+# 17. suggest_task_from_branch — since_hours recency filter
+# ---------------------------------------------------------------------------
+
+
+class TestSuggestTaskFromBranchSinceHours:
+    async def test_commits_older_than_since_hours_excluded_from_commit_count(
+        self, reset_server_state
+    ):
+        """suggest_task_from_branch() with since_hours=1 must exclude commits
+        older than 1 hour from commit_count.
+        """
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 5, "name": "My Feature", "project_id": 2, "project_name": "P"}
+        ]
+
+        # Within window (30 min ago)
+        recent_commit = MagicMock()
+        recent_commit.message = "feat: recent work"
+        recent_commit.committed_datetime = datetime.now(UTC) - timedelta(minutes=30)
+
+        # Outside window (2 hours ago, but since_hours=1)
+        old_commit = MagicMock()
+        old_commit.message = "feat: old work"
+        old_commit.committed_datetime = datetime.now(UTC) - timedelta(hours=2)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/my-feature"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [recent_commit, old_commit]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=1)
+
+        # Only the recent commit is within the 1-hour window
+        assert result["commit_count"] == 1
+
+    async def test_all_commits_within_window_all_counted(
+        self, reset_server_state
+    ):
+        """Commits within the window are all counted in commit_count."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [
+            {"id": 5, "name": "My Feature", "project_id": 2, "project_name": "P"}
+        ]
+
+        # Both within 24-hour window
+        c1 = MagicMock()
+        c1.message = "work item one"
+        c1.committed_datetime = datetime.now(UTC) - timedelta(hours=1)
+
+        c2 = MagicMock()
+        c2.message = "work item two"
+        c2.committed_datetime = datetime.now(UTC) - timedelta(hours=23)
+
+        fake_branch = MagicMock()
+        fake_branch.name = "feat/my-feature"
+
+        fake_repo = MagicMock()
+        fake_repo.iter_commits.return_value = [c1, c2]
+        type(fake_repo).active_branch = PropertyMock(return_value=fake_branch)
+
+        with patch("chrono.server.git") as mock_git:
+            mock_git.Repo.return_value = fake_repo
+            mock_git.InvalidGitRepositoryError = Exception
+
+            result = await server_module.suggest_task_from_branch(since_hours=24)
+
+        assert result["commit_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 18. log_from_branch — asymmetric input: project_id only
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchAsymmetricProjectIdOnly:
+    async def test_project_id_only_returns_error_dict(self, reset_server_state):
+        """log_from_branch(project_id=1) with no task_id must return a status:error dict."""
+        result = await server_module.log_from_branch(project_id=1)
+
+        assert result["status"] == "error"
+        assert "project_id" in result["message"].lower() or "both" in result["message"].lower()
+
+    async def test_project_id_only_makes_zero_odoo_calls(self, reset_server_state):
+        """log_from_branch(project_id=1) must not call any Odoo method."""
+        mock_client = reset_server_state
+
+        await server_module.log_from_branch(project_id=1)
+
+        mock_client.create_timesheet_entry.assert_not_called()
+        mock_client.list_my_tasks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 19. log_from_branch — asymmetric input: task_id only
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchAsymmetricTaskIdOnly:
+    async def test_task_id_only_returns_error_dict(self, reset_server_state):
+        """log_from_branch(task_id=2) with no project_id must return a status:error dict."""
+        result = await server_module.log_from_branch(task_id=2)
+
+        assert result["status"] == "error"
+        assert "task_id" in result["message"].lower() or "both" in result["message"].lower()
+
+    async def test_task_id_only_makes_zero_odoo_calls(self, reset_server_state):
+        """log_from_branch(task_id=2) must not call any Odoo method."""
+        mock_client = reset_server_state
+
+        await server_module.log_from_branch(task_id=2)
+
+        mock_client.create_timesheet_entry.assert_not_called()
+        mock_client.list_my_tasks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 20. log_from_branch — both-None path: helper returns ok → needs_confirmation
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchBothNoneOkRemapped:
+    async def test_both_none_ok_remapped_to_needs_confirmation(self, reset_server_state):
+        """log_from_branch() with no IDs: helper ok → needs_confirmation with candidates."""
+        suggest_result = {
+            "status": "ok",
+            "branch": "feat/auto-suggest",
+            "commit_count": 3,
+            "candidates": [
+                {
+                    "task_id": 42,
+                    "task_name": "MCP Server",
+                    "project_id": 1,
+                    "project_name": "Chrono",
+                    "score": 0.9,
+                    "confidence": "high",
+                }
+            ],
+        }
+
+        with patch(
+            "chrono.server._suggest_from_branch",
+            new_callable=AsyncMock,
+            return_value=suggest_result,
+        ):
+            result = await server_module.log_from_branch()
+
+        assert result["status"] == "needs_confirmation"
+        assert len(result["candidates"]) == 1
+        assert result["candidates"][0]["task_id"] == 42
+
+    async def test_both_none_no_odoo_write_calls(self, reset_server_state):
+        """log_from_branch() in suggest mode must not call create_timesheet_entry."""
+        mock_client = reset_server_state
+
+        suggest_result = {
+            "status": "ok",
+            "branch": "feat/x",
+            "commit_count": 1,
+            "candidates": [
+                {
+                    "task_id": 7,
+                    "task_name": "T",
+                    "project_id": 1,
+                    "project_name": "P",
+                    "score": 0.8,
+                    "confidence": "medium",
+                }
+            ],
+        }
+
+        with patch(
+            "chrono.server._suggest_from_branch",
+            new_callable=AsyncMock,
+            return_value=suggest_result,
+        ):
+            await server_module.log_from_branch()
+
+        mock_client.create_timesheet_entry.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 21. log_from_branch — both-None path: non-ok statuses propagated verbatim
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchBothNoneStatusPropagation:
+    @pytest.mark.parametrize(
+        "propagated_status",
+        ["detached_head", "branch_not_informative", "no_tasks_found"],
+    )
+    async def test_non_ok_status_propagated_verbatim(
+        self, reset_server_state, propagated_status
+    ):
+        """log_from_branch() in suggest mode must pass through non-ok statuses unchanged."""
+        suggest_result = {
+            "status": propagated_status,
+            "branch": None,
+            "commit_count": 0,
+            "candidates": [],
+        }
+
+        with patch(
+            "chrono.server._suggest_from_branch",
+            new_callable=AsyncMock,
+            return_value=suggest_result,
+        ):
+            result = await server_module.log_from_branch()
+
+        assert result["status"] == propagated_status
+
+    @pytest.mark.parametrize(
+        "propagated_status",
+        ["detached_head", "branch_not_informative", "no_tasks_found"],
+    )
+    async def test_non_ok_status_no_odoo_write_calls(
+        self, reset_server_state, propagated_status
+    ):
+        """Non-ok suggest statuses: no Odoo write calls occur."""
+        mock_client = reset_server_state
+
+        suggest_result = {
+            "status": propagated_status,
+            "branch": None,
+            "commit_count": 0,
+            "candidates": [],
+        }
+
+        with patch(
+            "chrono.server._suggest_from_branch",
+            new_callable=AsyncMock,
+            return_value=suggest_result,
+        ):
+            await server_module.log_from_branch()
+
+        mock_client.create_timesheet_entry.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 22. log_from_branch — both-None path calls _suggest_from_branch once with correct since_hours
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchCallsHelperOnce:
+    async def test_calls_suggest_helper_exactly_once_with_since_hours(
+        self, reset_server_state
+    ):
+        """log_from_branch(since_hours=48) in suggest mode must call _suggest_from_branch(48) once."""
+        suggest_result = {
+            "status": "ok",
+            "branch": "feat/x",
+            "commit_count": 0,
+            "candidates": [],
+        }
+
+        with patch(
+            "chrono.server._suggest_from_branch",
+            new_callable=AsyncMock,
+            return_value=suggest_result,
+        ) as mock_helper:
+            await server_module.log_from_branch(since_hours=48)
+
+        mock_helper.assert_called_once_with(48)
+
+
+# ---------------------------------------------------------------------------
+# 23. log_from_branch — MCP schema: project_id and task_id are nullable
+# ---------------------------------------------------------------------------
+
+
+class TestLogFromBranchSchema:
+    async def test_project_id_and_task_id_nullable_in_mcp_schema(self):
+        """log_from_branch inputSchema must allow null for project_id and task_id.
+
+        FastMCP (async list_tools) emits anyOf:[integer, null] for int | None = None params.
+        """
+        from chrono.server import mcp
+
+        tools = await mcp.list_tools()
+        log_tool = next((t for t in tools if t.name == "log_from_branch"), None)
+
+        assert log_tool is not None, "log_from_branch must be registered as an MCP tool"
+
+        schema = log_tool.inputSchema
+        props = schema.get("properties", {})
+
+        # project_id must be nullable
+        pid_schema = props.get("project_id", {})
+        pid_types = [entry.get("type") for entry in pid_schema.get("anyOf", [])]
+        assert "null" in pid_types, (
+            f"project_id must allow null; got anyOf={pid_schema.get('anyOf')}"
+        )
+
+        # task_id must be nullable
+        tid_schema = props.get("task_id", {})
+        tid_types = [entry.get("type") for entry in tid_schema.get("anyOf", [])]
+        assert "null" in tid_types, (
+            f"task_id must allow null; got anyOf={tid_schema.get('anyOf')}"
+        )

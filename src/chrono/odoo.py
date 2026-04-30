@@ -1,13 +1,15 @@
 """Odoo JSON-RPC client for the chrono MCP server.
 
-Uses httpx.AsyncClient for all HTTP communication.
+Uses the external /jsonrpc endpoint (service/method/args style) which accepts
+API keys directly — unlike /web/session/authenticate which requires a session.
 
 Design decisions:
 - OdooClient.authenticate() stores uid internally as self._uid.
-- All call_kw requests use _post_call_kw(); 401 → re-auth once → retry once.
+- All execute_kw requests use _call_kw(); 401 → re-auth once → retry once.
 - JSON-RPC error in result body ({"error": {...}}) raises OdooError.
 - api_key is stored as self._api_key (private); it NEVER appears in any
   exception message or log string.
+- list_projects() and list_tasks() filter results to the authenticated user.
 - create_task() is idempotent: search before create; return existing if found.
 - create_timesheet_entry() validates hours > 0 before making any HTTP call.
 """
@@ -19,27 +21,28 @@ import httpx
 
 from chrono.errors import AuthError, OdooError
 
-# Fields fetched for project and task lists
 _PROJECT_FIELDS = ["id", "name"]
 _TASK_FIELDS = ["id", "name"]
+_MY_TASK_FIELDS = ["id", "name", "project_id"]  # project_id is Many2one → [id, name]
 
 
 class OdooClient:
-    """Async client for Odoo JSON-RPC 2.0 API."""
+    """Async client for Odoo external JSON-RPC API (/jsonrpc endpoint)."""
 
     def __init__(
         self,
         url: str,
+        db: str,
         user: str,
         api_key: str,
         *,
         transport: httpx.MockTransport | None = None,
     ) -> None:
         self._url = url.rstrip("/")
+        self._db = db
         self._user = user
         self._api_key = api_key
         self._uid: int | None = None
-        # Allow injection of a mock transport for testing
         if transport is not None:
             self._client = httpx.AsyncClient(transport=transport)
         else:
@@ -52,18 +55,16 @@ class OdooClient:
     async def authenticate(self) -> None:
         """Authenticate with Odoo and store the session uid.
 
-        Raises AuthError if credentials are invalid (uid=False) or if the
-        server returns HTTP 401.
+        Raises AuthError if credentials are invalid (uid=False) or HTTP 401.
         """
         payload = _jsonrpc_payload(
-            "/web/session/authenticate",
-            params={
-                "db": False,
-                "login": self._user,
-                "password": self._api_key,
-            },
+            service="common",
+            method="authenticate",
+            args=[self._db, self._user, self._api_key, {}],
         )
-        response = await self._post("/web/session/authenticate", payload)
+        response = await self._post(payload)
+        if response.status_code == 401:
+            raise AuthError("HTTP 401 during authentication")
         data = response.json()
         uid = data.get("result")
         if not uid:
@@ -71,17 +72,21 @@ class OdooClient:
         self._uid = uid
 
     async def list_projects(self) -> list[dict]:
-        """Return all projects from Odoo as a list of dicts with id and name."""
+        """Return projects where the authenticated user is a member."""
+        uid = self._require_uid()
         result = await self._call_kw(
             model="project.project",
             method="search_read",
             args=[],
-            kwargs={"fields": _PROJECT_FIELDS, "domain": []},
+            kwargs={
+                "fields": _PROJECT_FIELDS,
+                "domain": [["favorite_user_ids", "in", [uid]]],
+            },
         )
         return result
 
     async def list_tasks(self, project_id: int) -> list[dict]:
-        """Return all tasks for the given project_id."""
+        """Return tasks for the given project."""
         result = await self._call_kw(
             model="project.task",
             method="search_read",
@@ -93,11 +98,57 @@ class OdooClient:
         )
         return result
 
+    async def list_my_tasks(self) -> list[dict]:
+        """Return tasks assigned to the authenticated user.
+
+        Returns a list of dicts with {id, name, project_id, project_name}.
+        project_id is unpacked from Odoo's [id, name] Many2one tuple.
+        Domain: [["user_ids", "in", [uid]]]
+
+        Raises OdooError if the server schema does not expose user_ids
+        (only available in Odoo 16/17 CE).
+        """
+        uid = self._require_uid()
+        try:
+            raw = await self._call_kw(
+                model="project.task",
+                method="search_read",
+                args=[],
+                kwargs={
+                    "fields": _MY_TASK_FIELDS,
+                    "domain": [["user_ids", "in", [uid]]],
+                },
+            )
+        except OdooError as exc:
+            if "user_ids" in str(exc):
+                raise OdooError(
+                    f"Field 'user_ids' not found on project.task — "
+                    f"this field requires Odoo 16/17 CE. "
+                    f"Original error: {exc}"
+                ) from exc
+            raise
+
+        result: list[dict] = []
+        for task in raw:
+            project_id_raw = task.get("project_id")
+            if isinstance(project_id_raw, (list, tuple)) and len(project_id_raw) == 2:
+                project_id_int = project_id_raw[0]
+                project_name = project_id_raw[1]
+            else:
+                project_id_int = project_id_raw
+                project_name = ""
+            result.append({
+                "id": task["id"],
+                "name": task["name"],
+                "project_id": project_id_int,
+                "project_name": project_name,
+            })
+        return result
+
     async def create_task(self, project_id: int, name: str) -> dict:
         """Return a task dict for (project_id, name), creating it if absent.
 
-        Idempotent: if a task with the given name already exists in the project,
-        the existing task is returned without creating a new one.
+        Idempotent: returns the existing task without creating a duplicate.
         """
         existing = await self._call_kw(
             model="project.task",
@@ -129,8 +180,7 @@ class OdooClient:
     ) -> int:
         """Create a timesheet entry and return the new record id.
 
-        Raises ValueError if hours <= 0 (validated client-side, before any
-        HTTP call, so no Odoo request is wasted on clearly-invalid input).
+        Raises ValueError if hours <= 0 — validated before any HTTP call.
         """
         if hours <= 0:
             raise ValueError(f"hours must be positive, got {hours!r}")
@@ -152,6 +202,11 @@ class OdooClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _require_uid(self) -> int:
+        if self._uid is None:
+            raise AuthError("Not authenticated — call authenticate() first")
+        return self._uid
+
     async def _call_kw(
         self,
         model: str,
@@ -159,65 +214,61 @@ class OdooClient:
         args: list,
         kwargs: dict,
     ) -> Any:
-        """Execute a JSON-RPC call_kw request with lazy 401 re-auth.
+        """Execute an execute_kw request with lazy 401 re-auth.
 
         On HTTP 401:
           1. Call authenticate() once.
           2. Retry the original request once.
           3. If still 401, raise AuthError.
         """
+        uid = self._require_uid()
         payload = _jsonrpc_payload(
-            "/web/dataset/call_kw",
-            params={
-                "model": model,
-                "method": method,
-                "args": args,
-                "kwargs": kwargs,
-            },
+            service="object",
+            method="execute_kw",
+            args=[self._db, uid, self._api_key, model, method, args, kwargs],
         )
-        response = await self._post("/web/dataset/call_kw", payload)
+        response = await self._post(payload)
         if response.status_code == 401:
-            # Re-authenticate once, then retry
             await self.authenticate()
-            response = await self._post("/web/dataset/call_kw", payload)
+            uid = self._require_uid()
+            payload = _jsonrpc_payload(
+                service="object",
+                method="execute_kw",
+                args=[self._db, uid, self._api_key, model, method, args, kwargs],
+            )
+            response = await self._post(payload)
             if response.status_code == 401:
                 raise AuthError("Session expired and re-authentication failed")
         return _extract_result(response.json())
 
-    async def _post(self, path: str, payload: dict) -> httpx.Response:
-        """POST JSON to the given path and return the httpx.Response."""
-        url = f"{self._url}{path}"
-        response = await self._client.post(url, json=payload)
-        if path == "/web/session/authenticate" and response.status_code == 401:
-            raise AuthError("HTTP 401 during authentication")
-        return response
+    async def _post(self, payload: dict) -> httpx.Response:
+        """POST JSON to /jsonrpc and return the httpx.Response."""
+        return await self._client.post(f"{self._url}/jsonrpc", json=payload)
 
 
 # ------------------------------------------------------------------
-# Pure helpers — no side effects, easy to test in isolation
+# Pure helpers
 # ------------------------------------------------------------------
 
 
-def _jsonrpc_payload(method_path: str, params: dict) -> dict:
-    """Build a JSON-RPC 2.0 payload dict."""
+def _jsonrpc_payload(service: str, method: str, args: list) -> dict:
+    """Build a /jsonrpc-style JSON-RPC 2.0 payload dict."""
     return {
         "jsonrpc": "2.0",
         "method": "call",
         "id": None,
-        "params": params,
+        "params": {
+            "service": service,
+            "method": method,
+            "args": args,
+        },
     }
 
 
 def _extract_result(data: dict) -> Any:
-    """Extract the result from a JSON-RPC response dict.
-
-    Raises OdooError if the response contains an 'error' key.
-    The error message is taken from the Odoo error data only — api_key
-    is never included.
-    """
+    """Extract result from a JSON-RPC response. Raises OdooError on error key."""
     if "error" in data:
         error = data["error"]
-        # Extract human-readable message from nested data if available
         msg = (
             error.get("data", {}).get("message")
             or error.get("message")
