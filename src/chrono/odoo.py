@@ -24,6 +24,7 @@ from chrono.errors import AuthError, OdooError
 _PROJECT_FIELDS = ["id", "name"]
 _TASK_FIELDS = ["id", "name"]
 _MY_TASK_FIELDS = ["id", "name", "project_id"]  # project_id is Many2one → [id, name]
+_TIMESHEET_FIELDS = ["id", "date", "unit_amount", "name", "employee_id"]
 
 
 class OdooClient:
@@ -142,6 +143,34 @@ class OdooClient:
                 "name": task["name"],
                 "project_id": project_id_int,
                 "project_name": project_name,
+            })
+        return result
+
+    async def list_task_hours(self, task_id: int) -> list[dict]:
+        """Return all timesheet entries for the given task.
+
+        Returns a list of dicts with {id, date, hours, description, employee}.
+        """
+        raw = await self._call_kw(
+            model="account.analytic.line",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": _TIMESHEET_FIELDS,
+                "domain": [["task_id", "=", task_id]],
+                "order": "date desc",
+            },
+        )
+        result: list[dict] = []
+        for entry in raw:
+            employee_raw = entry.get("employee_id")
+            employee = employee_raw[1] if isinstance(employee_raw, (list, tuple)) and len(employee_raw) == 2 else ""
+            result.append({
+                "id": entry["id"],
+                "date": entry["date"],
+                "hours": entry["unit_amount"],
+                "description": entry["name"],
+                "employee": employee,
             })
         return result
 

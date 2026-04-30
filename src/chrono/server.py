@@ -349,6 +349,25 @@ async def suggest_task_from_branch(since_hours: int = 24) -> dict:
     return await _suggest_from_branch(since_hours)
 
 
+@mcp.tool()
+async def get_task_hours(task_id: int) -> dict:
+    """Return all timesheet entries registered for a task.
+
+    Useful for checking what hours have already been logged before adding more.
+    Returns entries ordered by date descending with total hours summary.
+    """
+    client = await _get_client()
+    entries = await client.list_task_hours(task_id)
+    total = sum(e["hours"] for e in entries)
+    return {
+        "status": "ok",
+        "task_id": task_id,
+        "total_hours": total,
+        "entry_count": len(entries),
+        "entries": entries,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
