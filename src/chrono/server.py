@@ -350,6 +350,16 @@ async def suggest_task_from_branch(since_hours: int = 24) -> dict:
 
 
 @mcp.tool()
+async def get_task_detail(task_id: int) -> dict:
+    """Return metadata for a task: name, description, stage, project, and assignees."""
+    client = await _get_client()
+    detail = await client.get_task_detail(task_id)
+    if not detail:
+        return {"status": "not_found", "task_id": task_id}
+    return {"status": "ok", **detail}
+
+
+@mcp.tool()
 async def get_task_hours(task_id: int) -> dict:
     """Return all timesheet entries registered for a task.
 

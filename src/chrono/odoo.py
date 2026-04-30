@@ -25,6 +25,7 @@ _PROJECT_FIELDS = ["id", "name"]
 _TASK_FIELDS = ["id", "name"]
 _MY_TASK_FIELDS = ["id", "name", "project_id"]  # project_id is Many2one → [id, name]
 _TIMESHEET_FIELDS = ["id", "date", "unit_amount", "name", "employee_id"]
+_TASK_DETAIL_FIELDS = ["id", "name", "description", "stage_id", "user_ids", "project_id"]
 
 
 class OdooClient:
@@ -173,6 +174,33 @@ class OdooClient:
                 "employee": employee,
             })
         return result
+
+    async def get_task_detail(self, task_id: int) -> dict:
+        """Return metadata for a single task: name, description, stage, assignees, project."""
+        raw = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": _TASK_DETAIL_FIELDS,
+                "domain": [["id", "=", task_id]],
+                "limit": 1,
+            },
+        )
+        if not raw:
+            return {}
+        task = raw[0]
+        stage_raw = task.get("stage_id")
+        project_raw = task.get("project_id")
+        return {
+            "id": task["id"],
+            "name": task["name"],
+            "description": task.get("description") or "",
+            "stage": stage_raw[1] if isinstance(stage_raw, (list, tuple)) and len(stage_raw) == 2 else "",
+            "project_id": project_raw[0] if isinstance(project_raw, (list, tuple)) else project_raw,
+            "project_name": project_raw[1] if isinstance(project_raw, (list, tuple)) and len(project_raw) == 2 else "",
+            "assignees": [u[1] for u in task.get("user_ids", []) if isinstance(u, (list, tuple)) and len(u) == 2],
+        }
 
     async def create_task(self, project_id: int, name: str) -> dict:
         """Return a task dict for (project_id, name), creating it if absent.
