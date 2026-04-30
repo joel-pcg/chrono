@@ -1,6 +1,6 @@
 # chrono
 
-MCP server that logs hours to Odoo from Claude Desktop.
+MCP server that logs hours to Odoo from Claude Code or Claude Desktop. Tell Claude what you worked on and it figures out the task, checks what's already logged, and registers the time — no copy-pasting IDs.
 
 ## Prerequisites
 
@@ -10,42 +10,88 @@ MCP server that logs hours to Odoo from Claude Desktop.
 ## Setup
 
 ```bash
+git clone https://github.com/joel-pcg/chrono
+cd chrono
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+Copy and fill in your credentials:
+
+```bash
 cp .env.example .env
 ```
 
-Edit `.env` and fill in:
-
-```
+```env
 ODOO_URL=https://your-odoo.example.com
+ODOO_DB=your-database-name
 ODOO_USER=your@email.com
 ODOO_API_KEY=your-api-key-here
 ```
 
-## Install
+## Claude Code config
 
-```bash
-pip install -e .[dev]
+Add this to your `~/.claude.json` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "chrono": {
+      "type": "stdio",
+      "command": "/path/to/chrono/.venv/bin/chrono",
+      "args": [],
+      "cwd": "/path/to/chrono"
+    }
+  }
+}
 ```
 
-## Run (standalone)
-
-```bash
-python -m chrono
-```
+The server loads `.env` automatically from `cwd`.
 
 ## Claude Desktop config
 
-Copy the block from `mcp-config.example.json` into your Claude Desktop config file (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS) and fill in your credentials.
-
-The server reads `ODOO_URL`, `ODOO_USER`, and `ODOO_API_KEY` from the env block — no `.env` file is loaded when running under Claude Desktop.
+Copy the block from `mcp-config.example.json` into your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS) and fill in your credentials directly in the `env` block.
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `get_projects` | List active Odoo projects visible to the configured user |
-| `get_tasks` | List tasks for a given project ID |
+| `get_projects` | List active Odoo projects visible to you |
+| `get_tasks` | List tasks for a given project |
+| `get_task_detail` | Get task metadata: description, stage, assignees, project |
+| `get_task_hours` | Full timesheet history for a task with total hours |
+| `get_my_tasks` | List all tasks assigned to you across all projects |
 | `create_task` | Get or create a task by name on a project (idempotent) |
 | `log_hours` | Create a timesheet entry for today with explicit hours |
-| `close_session` | Log hours for the active session and reset session state; auto-detects duration |
-| `log_from_branch` | Read the git log of the current directory, group conventional commits, and log one entry per conceptual group |
+| `log_from_branch` | Read git log, group conventional commits, and log one entry per conceptual group. Omit `project_id`/`task_id` to auto-suggest from branch name first |
+| `suggest_task_from_branch` | Rank your assigned tasks by similarity to the current branch name and recent commits |
+| `close_session` | Log hours for the active timed session and reset it |
+
+## Typical workflow
+
+```
+# Check what you're assigned to
+get_projects → get_tasks
+
+# Before logging, see if hours are already registered
+get_task_hours(task_id: 12345)
+
+# Log hours with explicit task
+log_hours(project_id: 690, task_id: 12345, hours: 2, description: "...")
+
+# Or let chrono figure out the task from your git branch
+log_from_branch()
+# → returns candidates for confirmation
+log_from_branch(project_id: 690, task_id: 12345)
+# → logs after you confirm
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest tests/ -q
+```
+
+153 tests, ~94% coverage.
