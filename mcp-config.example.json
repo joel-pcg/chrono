@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "chrono": {
+      "command": "python",
+      "args": ["-m", "chrono"],
+      "env": {
+        "ODOO_URL": "https://your-odoo.example.com",
+        "ODOO_USER": "your@email.com",
+        "ODOO_API_KEY": "your-api-key-here"
+      }
+    }
+  }
+}
