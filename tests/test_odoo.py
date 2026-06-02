@@ -443,3 +443,107 @@ class TestListMyTasks:
         msg = str(exc_info.value)
         assert "user_ids" in msg
         assert "16" in msg or "17" in msg
+
+
+# ---------------------------------------------------------------------------
+# update_task_description — happy path, not_found, empty description
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTaskDescription:
+    async def test_happy_path_issues_write_and_returns_true(self):
+        """update_task_description() must issue search_read then write and return True.
+
+        Sequence: authenticate → search_read (found) → write.
+        HIGHEST-VALUE assertion: the write request carries the exact payload shape:
+        params["args"][4] == "write", params["args"][5] == [[task_id], {"description": desc}].
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                # authenticate
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                # search_read → task found
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 10}]})
+            # write → True
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_description(10, "new desc")
+
+        assert result is True
+        assert len(recorded) == 3
+
+        # Verify the write request shape on the wire
+        third = json.loads(recorded[2])
+        assert third["params"]["args"][4] == "write"
+        assert third["params"]["args"][5] == [[10], {"description": "new desc"}]
+
+    async def test_not_found_returns_false_and_issues_no_write(self):
+        """update_task_description() must return False and issue NO write when task is absent.
+
+        Sequence: authenticate → search_read (empty) — no third request.
+        Assert request count == 2 AND no recorded body has args[4] == "write".
+        (make_transport cycles responses, so count alone cannot prove write suppression.)
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                # authenticate
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            # search_read → empty (task not found)
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": []})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_description(999, "some text")
+
+        assert result is False
+        assert len(recorded) == 2
+
+        # Belt-and-suspenders: confirm no recorded request used "write"
+        for raw in recorded:
+            body = json.loads(raw)
+            args = body["params"].get("args", [])
+            # execute_kw args[4] is the Odoo method; only present when len >= 5
+            if len(args) >= 5:
+                assert args[4] != "write", "write must NOT be issued when task is not found"
+
+    async def test_empty_description_still_issues_write(self):
+        """update_task_description() with description="" must still issue write and return True.
+
+        Empty string is a valid clear/reset — no validation applied.
+        Assert: returns True, 3 requests, write args carry empty description.
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 10}]})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_description(10, "")
+
+        assert result is True
+        assert len(recorded) == 3
+
+        third = json.loads(recorded[2])
+        assert third["params"]["args"][4] == "write"
+        assert third["params"]["args"][5] == [[10], {"description": ""}]

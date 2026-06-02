@@ -992,6 +992,42 @@ class TestLogFromBranchCallsHelperOnce:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# update_task_description — MCP tool delegation + envelope
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTaskDescription:
+    async def test_ok_envelope_on_success(self, reset_server_state):
+        """update_task_description() must delegate to client and return ok envelope."""
+        mock_client = reset_server_state
+        mock_client.update_task_description.return_value = True
+
+        result = await server_module.update_task_description(task_id=10, description="x")
+
+        mock_client.update_task_description.assert_called_once_with(10, "x")
+        assert result == {"status": "ok", "task_id": 10}
+
+    async def test_not_found_envelope_when_client_returns_false(self, reset_server_state):
+        """update_task_description() must return not_found envelope when client returns False."""
+        mock_client = reset_server_state
+        mock_client.update_task_description.return_value = False
+
+        result = await server_module.update_task_description(task_id=999, description="some text")
+
+        assert result == {"status": "not_found", "task_id": 999}
+
+    async def test_empty_description_delegates(self, reset_server_state):
+        """update_task_description() with description="" must delegate and return ok (no server-side rejection)."""
+        mock_client = reset_server_state
+        mock_client.update_task_description.return_value = True
+
+        result = await server_module.update_task_description(task_id=10, description="")
+
+        mock_client.update_task_description.assert_called_once_with(10, "")
+        assert result["status"] == "ok"
+
+
 class TestLogFromBranchSchema:
     async def test_project_id_and_task_id_nullable_in_mcp_schema(self):
         """log_from_branch inputSchema must allow null for project_id and task_id.

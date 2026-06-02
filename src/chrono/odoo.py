@@ -227,6 +227,27 @@ class OdooClient:
         )
         return {"id": new_id, "name": name}
 
+    async def update_task_description(self, task_id: int, description: str) -> bool:
+        """Overwrite a task's description. Returns True on write, False if the task id does not exist.
+
+        Empty string is a valid value (clears the description) — no validation.
+        """
+        existing = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={"fields": ["id"], "domain": [["id", "=", task_id]], "limit": 1},
+        )
+        if not existing:
+            return False
+        await self._call_kw(
+            model="project.task",
+            method="write",
+            args=[[task_id], {"description": description}],
+            kwargs={},
+        )
+        return True
+
     async def create_timesheet_entry(
         self,
         project_id: int,

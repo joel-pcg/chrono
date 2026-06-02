@@ -360,6 +360,21 @@ async def get_task_detail(task_id: int) -> dict:
 
 
 @mcp.tool()
+async def update_task_description(task_id: int, description: str) -> dict:
+    """Overwrite the description of an Odoo task.
+
+    Returns {"status": "ok", "task_id": id} on success,
+    {"status": "not_found", "task_id": id} if the task does not exist.
+    Empty description is allowed (clears the field).
+    """
+    client = await _get_client()
+    updated = await client.update_task_description(task_id, description)
+    if not updated:
+        return {"status": "not_found", "task_id": task_id}
+    return {"status": "ok", "task_id": task_id}
+
+
+@mcp.tool()
 async def get_task_hours(task_id: int) -> dict:
     """Return all timesheet entries registered for a task.
 
