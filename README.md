@@ -62,7 +62,12 @@ Copy the block from `mcp-config.example.json` into your Claude Desktop config (`
 | `get_task_detail` | Get task metadata: description, stage, assignees, project |
 | `get_task_hours` | Full timesheet history for a task with total hours |
 | `get_my_tasks` | List all tasks assigned to you across all projects |
+| `get_subtasks` | Show a task's parent and its direct subtasks (see the hierarchy before reparenting or deleting) |
 | `create_task` | Get or create a task by name on a project (idempotent) |
+| `update_task_description` | Overwrite a task's description (empty string clears it) |
+| `set_parent_task` | Set or clear a task's parent — reparent a subtask, or detach it to top-level with `parent_id=None` |
+| `update_task_stage` | Move a task to a named stage (To Do / En Proceso / Code Review / Testing / Delivery). Stage name match is global and language-sensitive |
+| `delete_task` | Permanently delete a task (Odoo `unlink`). Guarded: refuses a task that has subtasks unless `cascade=True` |
 | `log_hours` | Create a timesheet entry for today with explicit hours |
 | `log_from_branch` | Read git log, group conventional commits, and log one entry per conceptual group. Omit `project_id`/`task_id` to auto-suggest from branch name first |
 | `suggest_task_from_branch` | Rank your assigned tasks by similarity to the current branch name and recent commits |
@@ -94,4 +99,4 @@ pip install -e ".[dev]"
 pytest tests/ -q
 ```
 
-153 tests, ~94% coverage.
+186 tests, ~94% coverage.
