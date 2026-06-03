@@ -360,6 +360,21 @@ async def get_task_detail(task_id: int) -> dict:
 
 
 @mcp.tool()
+async def update_task_description(task_id: int, description: str) -> dict:
+    """Overwrite the description of an Odoo task.
+
+    Returns {"status": "ok", "task_id": id} on success,
+    {"status": "not_found", "task_id": id} if the task does not exist.
+    Empty description is allowed (clears the field).
+    """
+    client = await _get_client()
+    updated = await client.update_task_description(task_id, description)
+    if not updated:
+        return {"status": "not_found", "task_id": task_id}
+    return {"status": "ok", "task_id": task_id}
+
+
+@mcp.tool()
 async def get_task_hours(task_id: int) -> dict:
     """Return all timesheet entries registered for a task.
 
@@ -376,6 +391,88 @@ async def get_task_hours(task_id: int) -> dict:
         "entry_count": len(entries),
         "entries": entries,
     }
+
+
+@mcp.tool()
+async def get_subtasks(task_id: int) -> dict:
+    """Return a task's parent and its direct subtasks.
+
+    Fetches the parent task (if any) and the list of immediate children,
+    letting the caller see the full hierarchy around a task — both up and
+    one level down.  Useful before reparenting or before deciding whether
+    it is safe to delete.
+
+    Returns ``{"status": "not_found", "task_id": id}`` when the task does
+    not exist, or ``{"status": "ok", "task_id", "parent_id", "parent_name",
+    "subtasks": [...]}`` on success.
+    """
+    client = await _get_client()
+    result = await client.get_subtasks(task_id)
+    if not result:
+        return {"status": "not_found", "task_id": task_id}
+    return {"status": "ok", **result}
+
+
+@mcp.tool()
+async def set_parent_task(task_id: int, parent_id: int | None = None) -> dict:
+    """Set or clear the parent of a task (reparenting).
+
+    Pass parent_id to attach the task under a parent.  Pass parent_id=None
+    (or omit it) to detach the task from its current parent, making it a
+    top-level task.
+
+    Returns ``{"status": "ok", "task_id": id}`` on success,
+    ``{"status": "not_found", "task_id": id}`` if the task does not exist.
+    """
+    client = await _get_client()
+    updated = await client.set_parent_task(task_id, parent_id)
+    if not updated:
+        return {"status": "not_found", "task_id": task_id}
+    return {"status": "ok", "task_id": task_id}
+
+
+@mcp.tool()
+async def delete_task(task_id: int, cascade: bool = False) -> dict:
+    """Permanently delete an Odoo task.
+
+    WARNING: this action is irreversible.  The task and all its timesheet
+    entries are removed from Odoo with no undo.
+
+    Safety guard: if the task has subtasks, the deletion is REFUSED and an
+    error dict is returned explaining how many children exist.  Pass
+    cascade=True to override this guard and delete the parent (Odoo will
+    cascade the deletion to all child tasks automatically).
+
+    Return shapes:
+
+    - ``{"status": "deleted", "task_id": int}`` — deleted successfully.
+    - ``{"status": "not_found", "task_id": int}`` — task does not exist.
+    - ``{"status": "has_subtasks", "child_count": int, "child_ids": [...]}``
+      — refused; pass cascade=True to force deletion of the parent.  How child
+      tasks are handled depends on the ``ondelete`` rule configured for
+      ``project.task.parent_id`` in this Odoo instance — they may be deleted
+      or orphaned (parent_id cleared).  Verify against the live instance.
+    """
+    client = await _get_client()
+    return await client.delete_task(task_id, cascade)
+
+
+@mcp.tool()
+async def update_task_stage(task_id: int, stage: str) -> dict:
+    """Move a task to a named stage.
+
+    Resolves the stage name (e.g. 'To Do', 'En Proceso', 'Code Review',
+    'Testing', 'Delivery') to its Odoo id, then writes stage_id on the task.
+    Stage name lookup is global (not project-scoped) — v1 behaviour.
+
+    Return shapes:
+
+    - ``{"status": "ok", "task_id": int, "stage": str}`` — stage updated.
+    - ``{"status": "stage_not_found", "stage": str}`` — no stage with that name exists.
+    - ``{"status": "not_found", "task_id": int}`` — task does not exist.
+    """
+    client = await _get_client()
+    return await client.update_task_stage(task_id, stage)
 
 
 # ---------------------------------------------------------------------------

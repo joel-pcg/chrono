@@ -26,6 +26,9 @@ _TASK_FIELDS = ["id", "name"]
 _MY_TASK_FIELDS = ["id", "name", "project_id"]  # project_id is Many2one → [id, name]
 _TIMESHEET_FIELDS = ["id", "date", "unit_amount", "name", "employee_id"]
 _TASK_DETAIL_FIELDS = ["id", "name", "description", "stage_id", "user_ids", "project_id"]
+_TASK_HIERARCHY_FIELDS = ["id", "parent_id", "child_ids"]  # parent_id Many2one, child_ids One2many (ints)
+_TASK_CHILD_FIELDS = ["id", "name", "stage_id"]
+_STAGE_FIELDS = ["id", "name"]
 
 
 class OdooClient:
@@ -226,6 +229,212 @@ class OdooClient:
             kwargs={},
         )
         return {"id": new_id, "name": name}
+
+    async def update_task_description(self, task_id: int, description: str) -> bool:
+        """Overwrite a task's description. Returns True on write, False if the task id does not exist.
+
+        Empty string is a valid value (clears the description) — no validation.
+        """
+        existing = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={"fields": ["id"], "domain": [["id", "=", task_id]], "limit": 1},
+        )
+        if not existing:
+            return False
+        await self._call_kw(
+            model="project.task",
+            method="write",
+            args=[[task_id], {"description": description}],
+            kwargs={},
+        )
+        return True
+
+    async def get_subtasks(self, task_id: int) -> dict:
+        """Return a task's parent and its direct subtasks.
+
+        Fetches parent_id and child_ids in a single search_read, then fetches
+        child details if child_ids is non-empty.  Returns {} if the task does
+        not exist (mirrors get_task_detail empty behaviour).
+
+        Return shape::
+
+            {
+                "task_id": int,
+                "parent_id": int | None,
+                "parent_name": str | None,
+                "subtasks": [{"id": int, "name": str, "stage": str}, ...],
+            }
+        """
+        raw = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": _TASK_HIERARCHY_FIELDS,
+                "domain": [["id", "=", task_id]],
+                "limit": 1,
+            },
+        )
+        if not raw:
+            return {}
+        task = raw[0]
+
+        # Unwrap parent_id Many2one — comes back as [id, name] or False
+        parent_raw = task.get("parent_id")
+        if isinstance(parent_raw, (list, tuple)) and len(parent_raw) == 2:
+            parent_id_int: int | None = parent_raw[0]
+            parent_name: str | None = parent_raw[1]
+        else:
+            parent_id_int = None
+            parent_name = None
+
+        # child_ids is a flat list of ints (One2many)
+        child_ids: list[int] = task.get("child_ids") or []
+
+        subtasks: list[dict] = []
+        if child_ids:
+            children_raw = await self._call_kw(
+                model="project.task",
+                method="search_read",
+                args=[],
+                kwargs={
+                    "fields": _TASK_CHILD_FIELDS,
+                    "domain": [["id", "in", child_ids]],
+                },
+            )
+            for child in children_raw:
+                stage_raw = child.get("stage_id")
+                stage_name = (
+                    stage_raw[1]
+                    if isinstance(stage_raw, (list, tuple)) and len(stage_raw) == 2
+                    else ""
+                )
+                subtasks.append({
+                    "id": child["id"],
+                    "name": child["name"],
+                    "stage": stage_name,
+                })
+
+        return {
+            "task_id": task_id,
+            "parent_id": parent_id_int,
+            "parent_name": parent_name,
+            "subtasks": subtasks,
+        }
+
+    async def set_parent_task(self, task_id: int, parent_id: int | None) -> bool:
+        """Set (or clear) the parent of a task.
+
+        Passing parent_id=None clears the parent (writes False to Odoo's Many2one).
+        Returns True on success, False if the task does not exist.
+        """
+        existing = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={"fields": ["id"], "domain": [["id", "=", task_id]], "limit": 1},
+        )
+        if not existing:
+            return False
+        await self._call_kw(
+            model="project.task",
+            method="write",
+            args=[[task_id], {"parent_id": parent_id if parent_id is not None else False}],
+            kwargs={},
+        )
+        return True
+
+    async def delete_task(self, task_id: int, cascade: bool = False) -> dict:
+        """Delete a task from Odoo.
+
+        Safety guard: refuses to delete a task that has subtasks unless
+        cascade=True is explicitly passed.  This prevents silently orphaning
+        or destroying entire sub-trees.
+
+        Return shapes:
+
+        - ``{"status": "deleted", "task_id": int}`` — unlink succeeded.
+        - ``{"status": "not_found", "task_id": int}`` — task does not exist.
+        - ``{"status": "has_subtasks", "child_count": int, "child_ids": list[int]}``
+          — task has children and cascade was not requested; nothing was deleted.
+          With cascade=True the parent is unlinked; whether children are deleted
+          or orphaned depends on the ``ondelete`` rule for ``parent_id`` in this
+          Odoo version — verify against the live instance.
+        """
+        raw = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": ["id", "child_ids"],
+                "domain": [["id", "=", task_id]],
+                "limit": 1,
+            },
+        )
+        if not raw:
+            return {"status": "not_found", "task_id": task_id}
+
+        child_ids: list[int] = raw[0].get("child_ids") or []
+        if child_ids and not cascade:
+            return {
+                "status": "has_subtasks",
+                "child_count": len(child_ids),
+                "child_ids": child_ids,
+            }
+
+        await self._call_kw(
+            model="project.task",
+            method="unlink",
+            args=[[task_id]],
+            kwargs={},
+        )
+        return {"status": "deleted", "task_id": task_id}
+
+    async def update_task_stage(self, task_id: int, stage: str) -> dict:
+        """Move a task to a named stage (e.g. 'To Do', 'En Proceso', 'Delivery').
+
+        Stage name is resolved to an id via the project.task.type model.
+        A global name match is used (v1 — not project-scoped).
+
+        Return shapes:
+
+        - ``{"status": "ok", "task_id": int, "stage": str}`` — stage updated.
+        - ``{"status": "stage_not_found", "stage": str}`` — no stage with that name.
+        - ``{"status": "not_found", "task_id": int}`` — task does not exist.
+        """
+        # Resolve stage name → id first so stage errors are caught early
+        stage_rows = await self._call_kw(
+            model="project.task.type",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": _STAGE_FIELDS,
+                "domain": [["name", "=", stage]],
+                "limit": 1,
+            },
+        )
+        if not stage_rows:
+            return {"status": "stage_not_found", "stage": stage}
+        stage_id = stage_rows[0]["id"]
+
+        existing = await self._call_kw(
+            model="project.task",
+            method="search_read",
+            args=[],
+            kwargs={"fields": ["id"], "domain": [["id", "=", task_id]], "limit": 1},
+        )
+        if not existing:
+            return {"status": "not_found", "task_id": task_id}
+
+        await self._call_kw(
+            model="project.task",
+            method="write",
+            args=[[task_id], {"stage_id": stage_id}],
+            kwargs={},
+        )
+        return {"status": "ok", "task_id": task_id, "stage": stage}
 
     async def create_timesheet_entry(
         self,
