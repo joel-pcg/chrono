@@ -547,3 +547,333 @@ class TestUpdateTaskDescription:
         third = json.loads(recorded[2])
         assert third["params"]["args"][4] == "write"
         assert third["params"]["args"][5] == [[10], {"description": ""}]
+
+
+# ---------------------------------------------------------------------------
+# get_subtasks — hierarchy: parent + children
+# ---------------------------------------------------------------------------
+
+
+class TestGetSubtasks:
+    async def test_happy_path_returns_parent_and_subtasks(self):
+        """get_subtasks() must return parent_id, parent_name, and subtask details.
+
+        Sequence: authenticate → search_read (task hierarchy) → search_read (children).
+        parent_id comes back as a [id, name] Many2one tuple; child_ids as flat ints.
+        """
+        hierarchy_payload = [{
+            "id": 10,
+            "parent_id": [5, "Parent Task"],
+            "child_ids": [20, 21],
+        }]
+        children_payload = [
+            {"id": 20, "name": "Child A", "stage_id": [3, "To Do"]},
+            {"id": 21, "name": "Child B", "stage_id": [4, "En Proceso"]},
+        ]
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},                  # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": hierarchy_payload},  # search task
+            {"jsonrpc": "2.0", "id": None, "result": children_payload},   # search children
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.get_subtasks(10)
+
+        assert result["task_id"] == 10
+        assert result["parent_id"] == 5
+        assert result["parent_name"] == "Parent Task"
+        assert len(result["subtasks"]) == 2
+        assert result["subtasks"][0] == {"id": 20, "name": "Child A", "stage": "To Do"}
+        assert result["subtasks"][1] == {"id": 21, "name": "Child B", "stage": "En Proceso"}
+
+    async def test_task_with_no_parent_and_no_children(self):
+        """get_subtasks() with parent_id=False and child_ids=[] must return None parent and empty subtasks.
+
+        Only ONE search_read must be issued (no second call for children).
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [
+                {"id": 10, "parent_id": False, "child_ids": []}
+            ]})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.get_subtasks(10)
+
+        assert result["parent_id"] is None
+        assert result["parent_name"] is None
+        assert result["subtasks"] == []
+        # Only 2 calls: authenticate + one search_read (no second call for empty children)
+        assert len(recorded) == 2
+
+    async def test_not_found_returns_empty_dict(self):
+        """get_subtasks() must return {} when the task does not exist (mirrors get_task_detail)."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},  # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": []}, # search_read → not found
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.get_subtasks(999)
+        assert result == {}
+
+
+# ---------------------------------------------------------------------------
+# set_parent_task — reparenting
+# ---------------------------------------------------------------------------
+
+
+class TestSetParentTask:
+    async def test_happy_path_issues_write_with_parent_id(self):
+        """set_parent_task() must issue search_read then write {"parent_id": id} and return True.
+
+        Assert on the wire: write args[5] == [[task_id], {"parent_id": parent_id}].
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 10}]})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.set_parent_task(10, 5)
+
+        assert result is True
+        assert len(recorded) == 3
+        third = json.loads(recorded[2])
+        assert third["params"]["args"][4] == "write"
+        assert third["params"]["args"][5] == [[10], {"parent_id": 5}]
+
+    async def test_clear_parent_writes_false_to_odoo(self):
+        """set_parent_task(task_id, None) must write {"parent_id": False} (Odoo clears Many2one with False).
+
+        Assert on the wire: write args[5] == [[task_id], {"parent_id": False}].
+        No "write" with None must appear.
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 10}]})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.set_parent_task(10, None)
+
+        assert result is True
+        third = json.loads(recorded[2])
+        assert third["params"]["args"][4] == "write"
+        # Odoo Many2one is cleared with False, NOT None
+        assert third["params"]["args"][5] == [[10], {"parent_id": False}]
+
+    async def test_not_found_returns_false_and_no_write(self):
+        """set_parent_task() must return False and issue no write when task is absent."""
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": []})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.set_parent_task(999, 5)
+
+        assert result is False
+        assert len(recorded) == 2
+        for raw in recorded:
+            body = json.loads(raw)
+            args = body["params"].get("args", [])
+            if len(args) >= 5:
+                assert args[4] != "write", "write must NOT be issued when task is not found"
+
+
+# ---------------------------------------------------------------------------
+# delete_task — guard + cascade + not_found
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteTask:
+    async def test_happy_path_no_children_calls_unlink(self):
+        """delete_task() with no children must call unlink and return deleted status."""
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [
+                    {"id": 10, "child_ids": []}
+                ]})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.delete_task(10)
+
+        assert result == {"status": "deleted", "task_id": 10}
+        # Verify unlink was called on the wire
+        third = json.loads(recorded[2])
+        assert third["params"]["args"][4] == "unlink"
+        assert third["params"]["args"][5] == [[10]]
+
+    async def test_has_subtasks_without_cascade_refuses_deletion(self):
+        """delete_task() with children and cascade=False must return has_subtasks and NOT call unlink.
+
+        This is the footgun guard: never silently delete a parent with children.
+        Assert on the wire: no request with args[4]=='unlink' appears.
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [
+                {"id": 10, "child_ids": [20, 21]}
+            ]})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.delete_task(10, cascade=False)
+
+        assert result["status"] == "has_subtasks"
+        assert result["child_count"] == 2
+        assert result["child_ids"] == [20, 21]
+
+        # Belt-and-suspenders: no unlink must have been issued
+        for raw in recorded:
+            body = json.loads(raw)
+            args = body["params"].get("args", [])
+            if len(args) >= 5:
+                assert args[4] != "unlink", "unlink must NOT be issued when task has children without cascade"
+
+    async def test_has_subtasks_with_cascade_calls_unlink(self):
+        """delete_task() with children and cascade=True must call unlink."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},                                        # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": [{"id": 10, "child_ids": [20, 21]}]},      # search_read
+            {"jsonrpc": "2.0", "id": None, "result": True},                                     # unlink
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.delete_task(10, cascade=True)
+        assert result == {"status": "deleted", "task_id": 10}
+
+    async def test_not_found_returns_not_found_dict(self):
+        """delete_task() must return not_found when task does not exist."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},  # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": []}, # search_read → empty
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.delete_task(999)
+        assert result == {"status": "not_found", "task_id": 999}
+
+
+# ---------------------------------------------------------------------------
+# update_task_stage — stage resolution + task write
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTaskStage:
+    async def test_happy_path_resolves_stage_and_writes_stage_id(self):
+        """update_task_stage() must resolve stage name → id then write stage_id on the task.
+
+        Sequence: authenticate → search stage → search task → write.
+        Assert on the wire: write args[5] == [[task_id], {"stage_id": stage_id}].
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            if call_num == 2:
+                # stage search
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 7, "name": "En Proceso"}]})
+            if call_num == 3:
+                # task existence check
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": [{"id": 10}]})
+            # write
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": True})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_stage(10, "En Proceso")
+
+        assert result == {"status": "ok", "task_id": 10, "stage": "En Proceso"}
+        fourth = json.loads(recorded[3])
+        assert fourth["params"]["args"][4] == "write"
+        assert fourth["params"]["args"][5] == [[10], {"stage_id": 7}]
+
+    async def test_stage_not_found_returns_stage_not_found_dict(self):
+        """update_task_stage() must return stage_not_found when no matching stage exists.
+
+        No task lookup or write must occur.
+        """
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 1})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": []})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_stage(10, "Nonexistent Stage")
+
+        assert result == {"status": "stage_not_found", "stage": "Nonexistent Stage"}
+        # Only 2 calls: authenticate + stage search
+        assert len(recorded) == 2
+        for raw in recorded:
+            body = json.loads(raw)
+            args = body["params"].get("args", [])
+            if len(args) >= 5:
+                assert args[4] != "write", "write must NOT be issued when stage is not found"
+
+    async def test_task_not_found_returns_not_found_dict(self):
+        """update_task_stage() must return not_found when stage resolves but task is absent."""
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},                             # authenticate
+            {"jsonrpc": "2.0", "id": None, "result": [{"id": 7, "name": "To Do"}]},  # stage found
+            {"jsonrpc": "2.0", "id": None, "result": []},                             # task not found
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.update_task_stage(999, "To Do")
+        assert result == {"status": "not_found", "task_id": 999}

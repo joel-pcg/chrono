@@ -1057,3 +1057,193 @@ class TestLogFromBranchSchema:
         assert "null" in tid_types, (
             f"task_id must allow null; got anyOf={tid_schema.get('anyOf')}"
         )
+
+
+# ---------------------------------------------------------------------------
+# get_subtasks — hierarchy tool
+# ---------------------------------------------------------------------------
+
+
+class TestGetSubtasks:
+    async def test_ok_envelope_with_hierarchy(self, reset_server_state):
+        """get_subtasks() must delegate to client and wrap result in ok envelope."""
+        mock_client = reset_server_state
+        mock_client.get_subtasks.return_value = {
+            "task_id": 10,
+            "parent_id": 5,
+            "parent_name": "Parent Task",
+            "subtasks": [{"id": 20, "name": "Child A", "stage": "To Do"}],
+        }
+
+        result = await server_module.get_subtasks(task_id=10)
+
+        mock_client.get_subtasks.assert_called_once_with(10)
+        assert result["status"] == "ok"
+        assert result["task_id"] == 10
+        assert result["parent_id"] == 5
+        assert result["parent_name"] == "Parent Task"
+        assert len(result["subtasks"]) == 1
+
+    async def test_not_found_envelope_when_client_returns_empty(self, reset_server_state):
+        """get_subtasks() must return not_found envelope when client returns {}."""
+        mock_client = reset_server_state
+        mock_client.get_subtasks.return_value = {}
+
+        result = await server_module.get_subtasks(task_id=999)
+
+        assert result == {"status": "not_found", "task_id": 999}
+
+    async def test_ok_envelope_no_parent_no_children(self, reset_server_state):
+        """get_subtasks() with a root task with no children must return ok with empty subtasks."""
+        mock_client = reset_server_state
+        mock_client.get_subtasks.return_value = {
+            "task_id": 10,
+            "parent_id": None,
+            "parent_name": None,
+            "subtasks": [],
+        }
+
+        result = await server_module.get_subtasks(task_id=10)
+
+        assert result["status"] == "ok"
+        assert result["parent_id"] is None
+        assert result["subtasks"] == []
+
+
+# ---------------------------------------------------------------------------
+# set_parent_task — reparenting tool
+# ---------------------------------------------------------------------------
+
+
+class TestSetParentTask:
+    async def test_ok_envelope_on_success(self, reset_server_state):
+        """set_parent_task() must delegate to client and return ok envelope."""
+        mock_client = reset_server_state
+        mock_client.set_parent_task.return_value = True
+
+        result = await server_module.set_parent_task(task_id=10, parent_id=5)
+
+        mock_client.set_parent_task.assert_called_once_with(10, 5)
+        assert result == {"status": "ok", "task_id": 10}
+
+    async def test_not_found_envelope_when_client_returns_false(self, reset_server_state):
+        """set_parent_task() must return not_found envelope when client returns False."""
+        mock_client = reset_server_state
+        mock_client.set_parent_task.return_value = False
+
+        result = await server_module.set_parent_task(task_id=999, parent_id=5)
+
+        assert result == {"status": "not_found", "task_id": 999}
+
+    async def test_clear_parent_passes_none_to_client(self, reset_server_state):
+        """set_parent_task() with no parent_id must pass None to client (clears parent)."""
+        mock_client = reset_server_state
+        mock_client.set_parent_task.return_value = True
+
+        result = await server_module.set_parent_task(task_id=10)
+
+        mock_client.set_parent_task.assert_called_once_with(10, None)
+        assert result == {"status": "ok", "task_id": 10}
+
+
+# ---------------------------------------------------------------------------
+# delete_task — deletion tool with subtask guard
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteTask:
+    async def test_deleted_status_passthrough(self, reset_server_state):
+        """delete_task() must delegate and pass through deleted status dict."""
+        mock_client = reset_server_state
+        mock_client.delete_task.return_value = {"status": "deleted", "task_id": 10}
+
+        result = await server_module.delete_task(task_id=10)
+
+        mock_client.delete_task.assert_called_once_with(10, False)
+        assert result == {"status": "deleted", "task_id": 10}
+
+    async def test_not_found_status_passthrough(self, reset_server_state):
+        """delete_task() must pass through not_found dict from client."""
+        mock_client = reset_server_state
+        mock_client.delete_task.return_value = {"status": "not_found", "task_id": 999}
+
+        result = await server_module.delete_task(task_id=999)
+
+        assert result == {"status": "not_found", "task_id": 999}
+
+    async def test_has_subtasks_status_passthrough(self, reset_server_state):
+        """delete_task() must pass through has_subtasks guard dict from client."""
+        mock_client = reset_server_state
+        mock_client.delete_task.return_value = {
+            "status": "has_subtasks",
+            "child_count": 3,
+            "child_ids": [20, 21, 22],
+        }
+
+        result = await server_module.delete_task(task_id=10)
+
+        assert result["status"] == "has_subtasks"
+        assert result["child_count"] == 3
+
+    async def test_cascade_true_is_forwarded_to_client(self, reset_server_state):
+        """delete_task(cascade=True) must pass cascade=True to the client method."""
+        mock_client = reset_server_state
+        mock_client.delete_task.return_value = {"status": "deleted", "task_id": 10}
+
+        await server_module.delete_task(task_id=10, cascade=True)
+
+        mock_client.delete_task.assert_called_once_with(10, True)
+
+
+# ---------------------------------------------------------------------------
+# update_task_stage — stage move tool
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTaskStage:
+    async def test_ok_status_passthrough(self, reset_server_state):
+        """update_task_stage() must delegate to client and pass through ok dict."""
+        mock_client = reset_server_state
+        mock_client.update_task_stage.return_value = {
+            "status": "ok",
+            "task_id": 10,
+            "stage": "Code Review",
+        }
+
+        result = await server_module.update_task_stage(task_id=10, stage="Code Review")
+
+        mock_client.update_task_stage.assert_called_once_with(10, "Code Review")
+        assert result == {"status": "ok", "task_id": 10, "stage": "Code Review"}
+
+    async def test_stage_not_found_passthrough(self, reset_server_state):
+        """update_task_stage() must pass through stage_not_found dict from client."""
+        mock_client = reset_server_state
+        mock_client.update_task_stage.return_value = {
+            "status": "stage_not_found",
+            "stage": "Bogus Stage",
+        }
+
+        result = await server_module.update_task_stage(task_id=10, stage="Bogus Stage")
+
+        assert result == {"status": "stage_not_found", "stage": "Bogus Stage"}
+
+    async def test_task_not_found_passthrough(self, reset_server_state):
+        """update_task_stage() must pass through not_found dict from client."""
+        mock_client = reset_server_state
+        mock_client.update_task_stage.return_value = {
+            "status": "not_found",
+            "task_id": 999,
+        }
+
+        result = await server_module.update_task_stage(task_id=999, stage="To Do")
+
+        assert result == {"status": "not_found", "task_id": 999}
+
+    async def test_stage_forwarded_exactly_to_client(self, reset_server_state):
+        """update_task_stage() must forward stage string unchanged to client."""
+        mock_client = reset_server_state
+        mock_client.update_task_stage.return_value = {"status": "ok", "task_id": 5, "stage": "Delivery"}
+
+        await server_module.update_task_stage(task_id=5, stage="Delivery")
+
+        mock_client.update_task_stage.assert_called_once_with(5, "Delivery")
