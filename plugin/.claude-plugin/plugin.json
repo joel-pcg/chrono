@@ -1,0 +1,6 @@
+{
+  "name": "chrono",
+  "description": "Chrono time-tracking MCP server (Odoo hours, tasks, projects) exposed as a Claude Code plugin",
+  "version": "1.0.0",
+  "author": { "name": "Joel German" }
+}

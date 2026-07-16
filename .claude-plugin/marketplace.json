@@ -1,0 +1,11 @@
+{
+  "name": "chrono-marketplace",
+  "owner": { "name": "Joel German" },
+  "plugins": [
+    {
+      "name": "chrono",
+      "source": "./plugin",
+      "description": "Chrono time-tracking MCP server (Odoo hours, tasks, projects)"
+    }
+  ]
+}
