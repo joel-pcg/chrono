@@ -30,7 +30,25 @@ ODOO_USER=your@email.com
 ODOO_API_KEY=your-api-key-here
 ```
 
-## Claude Code config
+## Install as a Claude Code plugin (recommended)
+
+Requires [uv](https://docs.astral.sh/uv/) (`brew install uv`). Inside Claude Code:
+
+```
+/plugin marketplace add joel-pcg/chrono
+/plugin install chrono@chrono-marketplace
+```
+
+The plugin runs the server with `uvx` directly from this repo — no clone or venv needed. Set your credentials as environment variables in your shell profile (the plugin expands them at launch):
+
+```bash
+export ODOO_URL=https://your-odoo.example.com
+export ODOO_DB=your-database-name
+export ODOO_USER=your@email.com
+export ODOO_API_KEY=your-api-key-here
+```
+
+## Claude Code config (manual, without plugin)
 
 Add this to your `~/.claude.json` under `mcpServers`:
 

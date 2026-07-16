@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "chrono": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/joel-pcg/chrono", "chrono"],
+      "env": {
+        "ODOO_URL": "${ODOO_URL}",
+        "ODOO_DB": "${ODOO_DB}",
+        "ODOO_USER": "${ODOO_USER}",
+        "ODOO_API_KEY": "${ODOO_API_KEY}"
+      }
+    }
+  }
+}
