@@ -15,6 +15,7 @@ Design decisions:
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import httpx
@@ -435,6 +436,78 @@ class OdooClient:
             kwargs={},
         )
         return {"status": "ok", "task_id": task_id, "stage": stage}
+
+    async def list_my_hours_today(self) -> list[dict]:
+        """Return today's timesheet entries for the authenticated user.
+
+        Domain: [["user_id","=",uid],["date","=",today_iso]].
+        Fields include task_id and project_id (Many2one → [id, name]) in addition to
+        the standard _TIMESHEET_FIELDS. These are not in _TIMESHEET_FIELDS (which is
+        used for task-scoped queries), so a local field list is built here.
+
+        Returns a list of dicts::
+
+            {
+                "id": int,
+                "date": str,
+                "hours": float,          # from unit_amount
+                "description": str,      # from name
+                "employee": str,         # from employee_id[1] or ""
+                "task_id": str | None,   # task name from task_id Many2one
+                "task_id_num": int | None,
+                "project": str | None,   # project name from project_id Many2one
+                "project_id_num": int | None,
+            }
+        """
+        uid = self._require_uid()
+        today = date.today().isoformat()
+        fields = ["id", "date", "unit_amount", "name", "employee_id", "task_id", "project_id"]
+        raw = await self._call_kw(
+            model="account.analytic.line",
+            method="search_read",
+            args=[],
+            kwargs={
+                "fields": fields,
+                "domain": [["user_id", "=", uid], ["date", "=", today]],
+                "order": "date desc",
+            },
+        )
+        result: list[dict] = []
+        for entry in raw:
+            employee_raw = entry.get("employee_id")
+            employee = (
+                employee_raw[1]
+                if isinstance(employee_raw, (list, tuple)) and len(employee_raw) == 2
+                else ""
+            )
+            task_raw = entry.get("task_id")
+            if isinstance(task_raw, (list, tuple)) and len(task_raw) == 2:
+                task_name: str | None = task_raw[1]
+                task_id_num: int | None = task_raw[0]
+            else:
+                task_name = None
+                task_id_num = None
+
+            project_raw = entry.get("project_id")
+            if isinstance(project_raw, (list, tuple)) and len(project_raw) == 2:
+                project_name: str | None = project_raw[1]
+                project_id_num: int | None = project_raw[0]
+            else:
+                project_name = None
+                project_id_num = None
+
+            result.append({
+                "id": entry["id"],
+                "date": entry["date"],
+                "hours": entry["unit_amount"],
+                "description": entry["name"],
+                "employee": employee,
+                "task_id": task_name,
+                "task_id_num": task_id_num,
+                "project": project_name,
+                "project_id_num": project_id_num,
+            })
+        return result
 
     async def create_timesheet_entry(
         self,

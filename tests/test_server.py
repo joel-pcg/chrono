@@ -32,7 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 
 import chrono.server as server_module
-from chrono.errors import NoRepoError
+from chrono.errors import AuthError, NoRepoError, OdooError
 from chrono.grouper import Commit, ConceptualEntry
 from chrono.odoo import OdooClient
 from chrono.session import SessionContext
@@ -1247,3 +1247,168 @@ class TestUpdateTaskStage:
         await server_module.update_task_stage(task_id=5, stage="Delivery")
 
         mock_client.update_task_stage.assert_called_once_with(5, "Delivery")
+
+
+# ---------------------------------------------------------------------------
+# Odoo error surfacing — OdooError / AuthError become {"status": "error", ...}
+# instead of propagating with an empty message through FastMCP.
+# ---------------------------------------------------------------------------
+
+
+class TestOdooErrorsSurfacedAsDict:
+    async def test_create_task_odoo_error_returns_error_dict(self, reset_server_state):
+        """OdooError from the client must become a structured error dict, not propagate."""
+        mock_client = reset_server_state
+        mock_client.create_task.side_effect = OdooError("Access Denied")
+
+        result = await server_module.create_task(project_id=690, name="Nueva task")
+
+        assert result["status"] == "error"
+        assert result["message"] == "Access Denied"
+        assert result["error_type"] == "OdooError"
+
+    async def test_get_projects_auth_error_returns_error_dict(self, reset_server_state):
+        """AuthError must be surfaced as a structured error dict with its message."""
+        mock_client = reset_server_state
+        mock_client.list_projects.side_effect = AuthError("Session expired")
+
+        result = await server_module.get_projects()
+
+        assert result["status"] == "error"
+        assert result["message"] == "Session expired"
+        assert result["error_type"] == "AuthError"
+
+    async def test_log_hours_still_raises_value_error(self, reset_server_state):
+        """Usage guards (ValueError) MUST still propagate — they are not Odoo errors."""
+        with pytest.raises(ValueError, match="hours"):
+            await server_module.log_hours(
+                project_id=1, task_id=2, hours=0, description="x"
+            )
+
+    async def test_log_from_branch_still_raises_no_repo_error(self, reset_server_state):
+        """NoRepoError MUST still propagate — it is a usage/environment error."""
+        mock_client = reset_server_state
+        mock_client.list_my_tasks.return_value = [{"id": 1, "name": "t", "project_id": 1, "project_name": "p"}]
+        with patch.object(server_module.git, "Repo") as mock_repo:
+            mock_repo.side_effect = server_module.git.InvalidGitRepositoryError("nope")
+            with pytest.raises(NoRepoError):
+                await server_module.log_from_branch(project_id=1, task_id=2)
+
+
+# ---------------------------------------------------------------------------
+# get_my_hours_today — today's timesheet entries for the current user
+# ---------------------------------------------------------------------------
+
+
+class TestGetMyHoursToday:
+    async def test_returns_ok_status_total_hours_entry_count(self, reset_server_state):
+        """get_my_hours_today() must return status ok, correct total_hours, and entry_count."""
+        mock_client = reset_server_state
+        entries = [
+            {
+                "id": 101, "date": "2026-06-22", "hours": 1.5,
+                "description": "feature work", "employee": "Joel German",
+                "task_id": "Build parser", "task_id_num": 10,
+                "project": "Project Alpha", "project_id_num": 5,
+            },
+            {
+                "id": 102, "date": "2026-06-22", "hours": 2.0,
+                "description": "wrote tests", "employee": "Joel German",
+                "task_id": "Write docs", "task_id_num": 11,
+                "project": "Project Alpha", "project_id_num": 5,
+            },
+        ]
+        mock_client.list_my_hours_today.return_value = entries
+
+        result = await server_module.get_my_hours_today()
+
+        mock_client.list_my_hours_today.assert_called_once()
+        assert result["status"] == "ok"
+        assert result["total_hours"] == 3.5
+        assert result["entry_count"] == 2
+
+    async def test_by_task_breakdown_sums_per_task(self, reset_server_state):
+        """get_my_hours_today() must include a by_task list that sums hours per task."""
+        mock_client = reset_server_state
+        entries = [
+            {
+                "id": 101, "date": "2026-06-22", "hours": 1.5,
+                "description": "first session", "employee": "Joel German",
+                "task_id": "Build parser", "task_id_num": 10,
+                "project": "Project Alpha", "project_id_num": 5,
+            },
+            {
+                "id": 102, "date": "2026-06-22", "hours": 0.5,
+                "description": "second session", "employee": "Joel German",
+                "task_id": "Build parser", "task_id_num": 10,
+                "project": "Project Alpha", "project_id_num": 5,
+            },
+            {
+                "id": 103, "date": "2026-06-22", "hours": 2.0,
+                "description": "docs work", "employee": "Joel German",
+                "task_id": "Write docs", "task_id_num": 11,
+                "project": "Project Alpha", "project_id_num": 5,
+            },
+        ]
+        mock_client.list_my_hours_today.return_value = entries
+
+        result = await server_module.get_my_hours_today()
+
+        assert result["status"] == "ok"
+        assert result["total_hours"] == 4.0
+        by_task = result["by_task"]
+        assert isinstance(by_task, list)
+
+        # Build a lookup by task_id_num for easy assertion
+        by_task_dict = {row["task_id_num"]: row for row in by_task}
+        assert by_task_dict[10]["hours"] == 2.0
+        assert by_task_dict[10]["task"] == "Build parser"
+        assert by_task_dict[10]["project"] == "Project Alpha"
+        assert by_task_dict[11]["hours"] == 2.0
+        assert by_task_dict[11]["task"] == "Write docs"
+
+    async def test_entries_list_included_in_result(self, reset_server_state):
+        """get_my_hours_today() must include the full entries list in the result."""
+        mock_client = reset_server_state
+        entries = [
+            {
+                "id": 101, "date": "2026-06-22", "hours": 1.0,
+                "description": "some work", "employee": "Joel German",
+                "task_id": "Task A", "task_id_num": 10,
+                "project": "Proj", "project_id_num": 5,
+            },
+        ]
+        mock_client.list_my_hours_today.return_value = entries
+
+        result = await server_module.get_my_hours_today()
+
+        assert "entries" in result
+        assert len(result["entries"]) == 1
+        assert result["entries"][0]["id"] == 101
+
+    async def test_date_field_present_in_result(self, reset_server_state):
+        """get_my_hours_today() must include today's ISO date (UTC) in the result.
+
+        The server uses _today_iso() which is datetime.now(UTC).date().isoformat() —
+        matching the UTC date, consistent with all other tool date fields.
+        """
+        from datetime import UTC, datetime
+        mock_client = reset_server_state
+        mock_client.list_my_hours_today.return_value = []
+
+        result = await server_module.get_my_hours_today()
+
+        assert "date" in result
+        assert result["date"] == datetime.now(UTC).date().isoformat()
+
+    async def test_empty_entries_returns_zero_totals(self, reset_server_state):
+        """get_my_hours_today() with no entries must return total_hours=0 and empty by_task."""
+        mock_client = reset_server_state
+        mock_client.list_my_hours_today.return_value = []
+
+        result = await server_module.get_my_hours_today()
+
+        assert result["status"] == "ok"
+        assert result["total_hours"] == 0
+        assert result["entry_count"] == 0
+        assert result["by_task"] == []

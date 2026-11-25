@@ -877,3 +877,126 @@ class TestUpdateTaskStage:
         await client.authenticate()
         result = await client.update_task_stage(999, "To Do")
         assert result == {"status": "not_found", "task_id": 999}
+
+
+# ---------------------------------------------------------------------------
+# list_my_hours_today — timesheet entries for the current user, today
+# ---------------------------------------------------------------------------
+
+
+class TestListMyHoursToday:
+    async def test_maps_raw_rows_to_correct_shape(self):
+        """list_my_hours_today() must map raw account.analytic.line rows to the
+        expected shape: hours from unit_amount, employee from employee_id[1],
+        task_id/task_id_num from task_id Many2one, project/project_id_num from project_id Many2one.
+
+        Setup: 2 rows across 2 different tasks/projects.
+        Assert: all fields are correctly unwrapped.
+        """
+        from datetime import date
+
+        today = date.today().isoformat()
+        raw_rows = [
+            {
+                "id": 101,
+                "date": today,
+                "unit_amount": 1.5,
+                "name": "worked on feature",
+                "employee_id": [7, "Joel German"],
+                "task_id": [10, "Build parser"],
+                "project_id": [5, "Project Alpha"],
+            },
+            {
+                "id": 102,
+                "date": today,
+                "unit_amount": 2.0,
+                "name": "wrote tests",
+                "employee_id": [7, "Joel German"],
+                "task_id": [11, "Write docs"],
+                "project_id": [5, "Project Alpha"],
+            },
+        ]
+
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 42},      # authenticate → uid=42
+            {"jsonrpc": "2.0", "id": None, "result": raw_rows}, # search_read
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_my_hours_today()
+
+        assert len(result) == 2
+
+        # First entry
+        assert result[0]["id"] == 101
+        assert result[0]["date"] == today
+        assert result[0]["hours"] == 1.5
+        assert result[0]["description"] == "worked on feature"
+        assert result[0]["employee"] == "Joel German"
+        assert result[0]["task_id"] == "Build parser"
+        assert result[0]["task_id_num"] == 10
+        assert result[0]["project"] == "Project Alpha"
+        assert result[0]["project_id_num"] == 5
+
+        # Second entry
+        assert result[1]["id"] == 102
+        assert result[1]["hours"] == 2.0
+        assert result[1]["task_id"] == "Write docs"
+        assert result[1]["task_id_num"] == 11
+
+    async def test_domain_includes_uid_and_today(self):
+        """list_my_hours_today() must send domain [["user_id","=",uid],["date","=",today]]."""
+        from datetime import date
+
+        recorded: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request.content)
+            call_num = len(recorded)
+            if call_num == 1:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": 42})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": None, "result": []})
+
+        transport = httpx.MockTransport(handler)
+        client = make_client(transport)
+        await client.authenticate()
+        await client.list_my_hours_today()
+
+        # Inspect search_read request
+        second = json.loads(recorded[1])
+        domain = second["params"]["args"][6]["domain"]
+
+        today = date.today().isoformat()
+        assert ["user_id", "=", 42] in domain
+        assert ["date", "=", today] in domain
+
+    async def test_none_many2one_fields_fall_back_to_none(self):
+        """list_my_hours_today() with False/None task_id and project_id must return None values."""
+        from datetime import date
+
+        today = date.today().isoformat()
+        raw_rows = [
+            {
+                "id": 103,
+                "date": today,
+                "unit_amount": 0.5,
+                "name": "misc work",
+                "employee_id": False,
+                "task_id": False,
+                "project_id": False,
+            },
+        ]
+        transport = make_transport([
+            {"jsonrpc": "2.0", "id": None, "result": 1},
+            {"jsonrpc": "2.0", "id": None, "result": raw_rows},
+        ])
+        client = make_client(transport)
+        await client.authenticate()
+        result = await client.list_my_hours_today()
+
+        assert len(result) == 1
+        assert result[0]["task_id"] is None
+        assert result[0]["task_id_num"] is None
+        assert result[0]["project"] is None
+        assert result[0]["project_id_num"] is None
+        assert result[0]["employee"] == ""

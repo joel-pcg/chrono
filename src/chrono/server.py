@@ -1,7 +1,10 @@
-"""Chrono MCP server — seven tool-decorated async functions.
+"""Chrono MCP server — fourteen tool-decorated async functions.
 
 Design decisions:
 - FastMCP decorator API used (auto-generates schemas from type hints).
+- _surface_odoo_errors wraps every tool: OdooError/AuthError become a structured
+  {"status": "error", "message": ...} dict instead of propagating with an empty
+  reason through FastMCP. ValueError/NoRepoError (usage guards) still propagate.
 - Module-level _client seam: tests replace chrono.server._client with an AsyncMock.
 - _session singleton imported from chrono.session; tests mutate it directly.
 - import git at top level so tests can patch chrono.server.git.
@@ -16,14 +19,17 @@ Design decisions:
 """
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import TypeVar
 
 import git
 
 from mcp.server.fastmcp import FastMCP
 
-from chrono.errors import NoRepoError
+from chrono.errors import AuthError, NoRepoError, OdooError
 from chrono.grouper import Commit, group
 from chrono import matcher
 from chrono.matcher import _BRANCH_STOPWORDS, _tokenize
@@ -56,12 +62,45 @@ def _today_iso() -> str:
     return datetime.now(UTC).date().isoformat()
 
 
+_T = TypeVar("_T")
+
+
+def _surface_odoo_errors(
+    fn: Callable[..., Awaitable[_T]],
+) -> Callable[..., Awaitable[_T | dict]]:
+    """Convert Odoo-layer failures into a structured error dict.
+
+    FastMCP does not reliably forward exception messages to the LLM client —
+    a raised OdooError/AuthError surfaces as a tool error with an EMPTY reason.
+    Wrapping each tool catches those two and returns
+    ``{"status": "error", "message": str(exc), "error_type": ...}`` so the
+    caller always sees why the call failed.
+
+    Usage guards (ValueError) and environment errors (NoRepoError) are NOT
+    caught — they are caller/environment bugs and must propagate.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except (OdooError, AuthError) as exc:
+            return {
+                "status": "error",
+                "message": str(exc),
+                "error_type": type(exc).__name__,
+            }
+
+    return wrapper
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def get_projects() -> list[dict]:
     """Return the list of active Odoo projects visible to the configured user."""
     client = await _get_client()
@@ -69,6 +108,7 @@ async def get_projects() -> list[dict]:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def get_tasks(project_id: int) -> list[dict]:
     """Return tasks associated with the given project."""
     client = await _get_client()
@@ -76,6 +116,7 @@ async def get_tasks(project_id: int) -> list[dict]:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def create_task(project_id: int, name: str) -> dict:
     """Return a task for (project_id, name), creating it if it does not exist.
 
@@ -87,6 +128,7 @@ async def create_task(project_id: int, name: str) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def log_hours(
     project_id: int,
     task_id: int,
@@ -113,6 +155,7 @@ async def log_hours(
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def close_session(
     project_id: int,
     task_id: int,
@@ -153,6 +196,7 @@ async def close_session(
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def log_from_branch(
     project_id: int | None = None,
     task_id: int | None = None,
@@ -321,6 +365,7 @@ async def _suggest_from_branch(since_hours: int) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def suggest_task_from_branch(since_hours: int = 24) -> dict:
     """Suggest Odoo tasks matching the current git branch + recent commits.
 
@@ -350,6 +395,7 @@ async def suggest_task_from_branch(since_hours: int = 24) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def get_task_detail(task_id: int) -> dict:
     """Return metadata for a task: name, description, stage, project, and assignees."""
     client = await _get_client()
@@ -360,6 +406,7 @@ async def get_task_detail(task_id: int) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def update_task_description(task_id: int, description: str) -> dict:
     """Overwrite the description of an Odoo task.
 
@@ -375,6 +422,7 @@ async def update_task_description(task_id: int, description: str) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def get_task_hours(task_id: int) -> dict:
     """Return all timesheet entries registered for a task.
 
@@ -394,6 +442,59 @@ async def get_task_hours(task_id: int) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
+async def get_my_hours_today() -> dict:
+    """Return a summary of today's timesheet entries for the authenticated user.
+
+    Fetches all account.analytic.line rows where user_id matches the current user
+    and date equals today.  Returns a total, an entry count, a by-task breakdown,
+    and the full entry list.
+
+    Returns::
+
+        {
+            "status": "ok",
+            "date": "YYYY-MM-DD",
+            "total_hours": float,
+            "entry_count": int,
+            "by_task": [
+                {"task_id_num": int | None, "task": str | None, "project": str | None, "hours": float},
+                ...
+            ],
+            "entries": [...],   # raw mapped entries from OdooClient
+        }
+    """
+    client = await _get_client()
+    entries = await client.list_my_hours_today()
+    total_hours = sum(e["hours"] for e in entries)
+
+    # Build by_task: aggregate hours per task_id_num (key), keeping first seen name/project
+    by_task_map: dict = {}
+    for entry in entries:
+        key = entry["task_id_num"]
+        if key not in by_task_map:
+            by_task_map[key] = {
+                "task_id_num": key,
+                "task": entry["task_id"],
+                "project": entry["project"],
+                "hours": 0.0,
+            }
+        by_task_map[key]["hours"] += entry["hours"]
+
+    by_task = list(by_task_map.values())
+
+    return {
+        "status": "ok",
+        "date": _today_iso(),
+        "total_hours": total_hours,
+        "entry_count": len(entries),
+        "by_task": by_task,
+        "entries": entries,
+    }
+
+
+@mcp.tool()
+@_surface_odoo_errors
 async def get_subtasks(task_id: int) -> dict:
     """Return a task's parent and its direct subtasks.
 
@@ -414,6 +515,7 @@ async def get_subtasks(task_id: int) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def set_parent_task(task_id: int, parent_id: int | None = None) -> dict:
     """Set or clear the parent of a task (reparenting).
 
@@ -432,6 +534,7 @@ async def set_parent_task(task_id: int, parent_id: int | None = None) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def delete_task(task_id: int, cascade: bool = False) -> dict:
     """Permanently delete an Odoo task.
 
@@ -458,6 +561,7 @@ async def delete_task(task_id: int, cascade: bool = False) -> dict:
 
 
 @mcp.tool()
+@_surface_odoo_errors
 async def update_task_stage(task_id: int, stage: str) -> dict:
     """Move a task to a named stage.
 
